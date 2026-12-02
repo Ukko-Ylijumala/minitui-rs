@@ -21,7 +21,6 @@ log = ["dep:log"]
 local = ["timesince/local"]
 
 [dependencies]
-signal-hook = "0.3"
 crossterm = "0.29"
 # already in the tree through crossterm; here for the stderr capture's dup2 and poll
 rustix = { version = "1", features = ["event", "stdio"] }
@@ -36,6 +35,12 @@ unicode-width = "0.2"
 
 # the times of a LogView and the spans of a TimeChart: DateFormat, UtcOffset and
 # DurationFormat. Without its serde feature it has no dependencies of its own
+# the listener thread behind SignalHandler, shared with daemons and CLIs
+[dependencies.miniappkit]
+git = "https://github.com/Ukko-Ylijumala/miniappkit-rs"
+version = "0.1.3"
+features = ["signals"]
+
 [dependencies.timesince]
 git = "https://github.com/Ukko-Ylijumala/timesince-rs"
 version = "0.3.5"

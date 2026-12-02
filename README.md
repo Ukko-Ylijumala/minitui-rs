@@ -23,7 +23,7 @@ Not a framework: there is no app trait and no run loop. Each app keeps its own e
     - the lines stay in the buffer, never echoed, for the app to print again once the terminal is back
     - what it cannot save: the last words of a process that aborts (a stack overflow, a panic within a panic) go down with the pipe
 - **restore_terminal**: leave TUI mode early, e.g. from a signal handler that is about to exit
-- **SignalHandler**: SIGINT, SIGTERM, SIGHUP and SIGQUIT (configurable) on a listener thread, via signal-hook
+- **SignalHandler**: SIGINT, SIGTERM, SIGHUP and SIGQUIT (configurable) on a listener thread: miniappkit's, which daemons and CLIs share, with the terminal restored before it ends the process
     - with an `on_signal` callback, the first signal goes to the app's quit path, which drops the guard and does its own cleanup
     - a second signal while that shutdown is still under way restores the terminal and terminates the process by the signal's default action (turn off with `force_on_repeat(false)`)
     - without a callback, the first signal already does that, so a `kill` never leaves the shell in raw mode with the alternate screen up
