@@ -44,6 +44,8 @@ use crate::{NavOutcome, Scroll, tui_active};
 
 /// How std's panic report goes on after `thread 'name' `.
 static PANICKED_AT: &str = "panicked at";
+/// What ends a line or a column in a message; see [`one_row`].
+const ROW_BREAKS: [char; 3] = ['\n', '\r', '\t'];
 
 /**
 `LogBuffer::error(msg)` and friends: `msg` at that level, through the
@@ -347,7 +349,7 @@ impl LogEntry {
         if levels {
             spans.push(Span::raw(format!("{}: ", self.level)));
         }
-        spans.push(Span::styled(self.msg.clone(), self.level.style()));
+        spans.push(Span::styled(one_row(&self.msg), self.level.style()));
         Line::from(spans)
     }
 }
@@ -357,6 +359,19 @@ impl fmt::Display for LogEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let time = Stamp::DateTime.format(self.when).unwrap_or_default();
         write!(f, "{time} {}: {}", self.level, self.msg)
+    }
+}
+
+/**
+`msg` for the one row a message has in the pane: a line break or a tab
+shows as a space. The terminal draws no control character, so the lines of
+an error with its causes ran together without one, and columns apart by a
+tab likewise. Any other control character is left for the drawing to drop.
+*/
+fn one_row(msg: &str) -> String {
+    match msg.contains(ROW_BREAKS) {
+        true => msg.replace("\r\n", " ").replace(ROW_BREAKS, " "),
+        false => msg.to_string(),
     }
 }
 
@@ -687,7 +702,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use crate::buffer_rows;
+    use crate::{buffer_rows, render_buffer};
 
     fn numbered(capacity: usize, n: usize) -> LogBuffer {
         let log = LogBuffer::new(capacity);
@@ -908,5 +923,17 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(held, [(LogLevel::Warn, "hot".to_string())]);
+    }
+
+    #[test]
+    fn a_message_of_several_lines_on_its_one_row() {
+        let entry = |msg: &str| LogEntry { when: at(0), level: LogLevel::Error, msg: msg.into() };
+        let chain = entry("Error: open failed\n\nCaused by:\n    No such file");
+        assert_eq!(chain.line(Stamp::None, false).to_string(), "Error: open failed  Caused by:     No such file");
+        assert_eq!(entry("col1\tcol2\r\nnext").line(Stamp::None, false).to_string(), "col1 col2 next");
+        // as the terminal draws it: the breaks are spaces there, not nothing
+        let rows = buffer_rows(&render_buffer(Paragraph::new(chain.line(Stamp::None, false)), 60, 1));
+        assert_eq!(rows[0].trim_end(), "Error: open failed  Caused by:     No such file");
+        assert_eq!(chain.msg, "Error: open failed\n\nCaused by:\n    No such file", "the message itself is kept");
     }
 }
