@@ -96,10 +96,12 @@ pub struct TimeChart<'a> {
 impl<'a> Trace<'a> {
     /**
     Points `(seconds before now, value)`, oldest first; borrowed points
-    stay borrowed. A NaN value breaks the line there.
+    stay borrowed. A point that is no number breaks the line there: a NaN,
+    or an infinity (a rate over an interval of no length), which has no
+    place on a scale either.
     */
     pub fn new(name: impl Into<Cow<'a, str>>, points: impl Into<Cow<'a, [(f64, f64)]>>) -> Self {
-        let is_gap = |p: &(f64, f64)| p.1.is_nan();
+        let is_gap = |p: &(f64, f64)| !(p.0.is_finite() && p.1.is_finite());
         let segments = match points.into() {
             Cow::Borrowed(points) => points
                 .split(is_gap)
@@ -261,7 +263,8 @@ impl<'a> TimeChart<'a> {
                 .filter_map(Trace::oldest)
                 .fold(0.0, f64::min),
         };
-        if from < 0.0 { from } else { -1.0 }
+        // a span or a point beyond any time there is: as far back as a `Duration` goes
+        if from < 0.0 { from.max(-Duration::MAX.as_secs_f64()) } else { -1.0 }
     }
 
     /// The y axis's bottom and top, as drawn.
@@ -325,7 +328,8 @@ impl Widget for TimeChart<'_> {
         if self.x_labels {
             let dur: &dyn Fn(Duration) -> String = &span_label;
             let x_fmt = self.x_label.unwrap_or(dur);
-            let span = Duration::from_secs_f64(-from);
+            // a span no `Duration` holds (`Duration::MAX` in seconds, as a float, is one) is the longest there is
+            let span = Duration::try_from_secs_f64(-from).unwrap_or(Duration::MAX);
             x_axis = x_axis.labels([
                 label(format!("-{}", x_fmt(span))),
                 label(format!("-{}", x_fmt(span / 2))),
@@ -610,5 +614,34 @@ mod tests {
         assert!(!top(TimeChart::new([named()]).legend(false)).contains("rise"));
         assert!(!top(TimeChart::new([Trace::samples("", [1.0, 2.0], SECOND)])).contains('2'));
         assert!(top(TimeChart::new([named()])).contains(" rise 2 "));
+    }
+
+    #[test]
+    fn an_infinite_value_is_a_gap_and_no_part_of_the_scale() {
+        let points = [(-2.0, 500.0), (-1.0, f64::INFINITY), (0.0, 700.0)];
+        let chart = TimeChart::new(vec![Trace::new("rate", &points[..])]).nice(false).headroom(1.0);
+        assert_eq!(chart.y_bounds(), (0.0, 700.0));
+        assert_eq!(chart.traces[0].segments.len(), 2);
+        let below = [(-2.0, -5.0), (-1.0, f64::NEG_INFINITY), (0.0, 7.0)];
+        let chart = TimeChart::new(vec![Trace::new("", below.to_vec())]).nice(false).headroom(1.0).y_min(None);
+        assert_eq!(chart.y_bounds(), (-5.0, 7.0));
+        // a point at no time is no point
+        let nowhere = [(f64::NEG_INFINITY, 1.0), (f64::NAN, 2.0), (-1.0, 3.0)];
+        let chart = TimeChart::new(vec![Trace::new("", &nowhere[..])]);
+        assert_eq!(chart.x_from(), -1.0);
+    }
+
+    #[test]
+    fn a_span_no_duration_holds_is_drawn() {
+        let points = [(-2.0, 1.0), (0.0, 2.0)];
+        let far = [(-1e20, 1.0), (0.0, 2.0)];
+        for chart in [
+            TimeChart::new(vec![Trace::new("", &points[..])]).span(Duration::MAX),
+            TimeChart::new(vec![Trace::new("", &far[..])]),
+        ] {
+            assert!(chart.x_from().is_finite());
+            let rows = buffer_rows(&render_buffer(chart, 40, 8));
+            assert!(rows.iter().any(|row| row.contains("now")), "{rows:#?}");
+        }
     }
 }
