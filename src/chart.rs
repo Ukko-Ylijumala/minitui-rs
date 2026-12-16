@@ -162,10 +162,14 @@ impl<'a> Trace<'a> {
     fn values_since(&self, from: f64) -> impl Iterator<Item = f64> + '_ {
         self.segments
             .iter()
-            .flat_map(|s| s.iter())
-            .filter(move |p| p.0 >= from)
+            .flat_map(move |s| &s[since(s, from)..])
             .map(|p| p.1)
     }
+}
+
+/// Where in `points`, which rise in x, those from `from` seconds before now on begin.
+fn since(points: &[(f64, f64)], from: f64) -> usize {
+    points.partition_point(|p| p.0 < from)
 }
 
 /* ===== TimeChart ========================================================== */
@@ -342,16 +346,20 @@ impl Widget for TimeChart<'_> {
             .traces
             .iter()
             .flat_map(|t| {
-                t.segments.iter().map(|seg| {
+                t.segments.iter().filter_map(move |seg| {
                     let kind = match seg.len() {
                         1 => GraphType::Scatter,
                         _ => GraphType::Line,
                     };
-                    Dataset::default()
-                        .marker(Marker::Braille)
-                        .graph_type(kind)
-                        .style(t.style)
-                        .data(seg)
+                    /*
+                    Only what is on the axis, and the point before it, from
+                    which the line comes in at the left edge: the points of
+                    a long history behind a short span were all handed on,
+                    to be clipped away one by one on every frame.
+                    */
+                    let seg = &seg[since(seg, from).saturating_sub(1)..];
+                    let on_axis = seg.last().is_some_and(|newest| newest.0 >= from);
+                    on_axis.then(|| Dataset::default().marker(Marker::Braille).graph_type(kind).style(t.style).data(seg))
                 })
             })
             .collect();
@@ -643,5 +651,23 @@ mod tests {
             let rows = buffer_rows(&render_buffer(chart, 40, 8));
             assert!(rows.iter().any(|row| row.contains("now")), "{rows:#?}");
         }
+    }
+
+    #[test]
+    fn a_history_longer_than_the_span_draws_as_its_end_does() {
+        // 100,000 points a second apart, the last five minutes shown
+        let long: Vec<(f64, f64)> = (0..100_000).map(|i| (-(99_999.0 - f64::from(i)), f64::from(i % 97))).collect();
+        let span = Duration::from_secs(300);
+        // what is on the axis, and the point the line comes in from
+        let end = &long[long.len() - 302..];
+        let chart = |points: &[(f64, f64)]| TimeChart::new(vec![Trace::new("rate", points.to_vec())]).span(span);
+        assert_eq!(chart(&long).y_bounds(), chart(end).y_bounds());
+        assert_eq!(render_buffer(chart(&long), 80, 20), render_buffer(chart(end), 80, 20));
+        // a segment all of it before the span is not drawn, nor counted in the scale
+        let old = [(-900.0, 5000.0), (-800.0, 6000.0), (f64::NAN, 0.0), (-10.0, 1.0), (0.0, 2.0)];
+        let new = [(-10.0, 1.0), (0.0, 2.0)];
+        let chart = |points: &[(f64, f64)]| TimeChart::new(vec![Trace::new("", points.to_vec())]).span(span);
+        assert_eq!(chart(&old).y_bounds(), chart(&new).y_bounds());
+        assert_eq!(render_buffer(chart(&old), 60, 12), render_buffer(chart(&new), 60, 12));
     }
 }
