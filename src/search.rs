@@ -22,7 +22,8 @@ use crossterm::event::KeyEvent;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::{Filter, FilterBar, FilterOutcome, Scroll, tab_step, wrap_lines};
+use crate::scroll::borrowed;
+use crate::{Filter, FilterBar, FilterOutcome, Scroll, TextLayout, tab_step, wrap_lines};
 
 /* ===== consts and statics ================================================= */
 
@@ -40,10 +41,12 @@ A search in the lines of a text view.
 # use ratatui::layout::{Constraint, Layout};
 # use ratatui::text::Line;
 # use crossterm::event::{KeyCode, KeyEvent};
-use minitui::{FilterOutcome, Scroll, TextSearch, TextView};
+use minitui::{FilterOutcome, Scroll, TextLayout, TextSearch, TextView, ViewWrap};
 
 struct Viewer {
     lines: Vec<Line<'static>>,
+    /// what the view counted of all the lines: a new one with a new text
+    layout: TextLayout,
     scroll: Scroll,
     search: TextSearch,
     wrap: bool,
@@ -52,7 +55,8 @@ struct Viewer {
 }
 
 fn key(v: &mut Viewer, key: KeyEvent) {
-    let wrap = v.wrap.then_some(v.cols);
+    // `v.wrap.then_some(v.cols)` alone will do for a text of a few screens
+    let wrap = ViewWrap::from(v.wrap.then_some(v.cols)).layout(&v.layout);
     if v.search.is_editing() {
         // typed: searched again on every key, the first match brought into view
         if v.search.handle_key(key, &v.lines, &mut v.scroll, wrap) == FilterOutcome::Ignored {
@@ -72,8 +76,8 @@ fn key(v: &mut Viewer, key: KeyEvent) {
 fn draw(frame: &mut Frame, v: &mut Viewer) {
     let [body, bar] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     v.cols = body.width;
-    // the matches marked, the spans borrowed: no text is copied for a frame
-    let view = TextView::new(v.search.marked(&v.lines)).wrap(v.wrap).sideways(!v.wrap);
+    // the lines borrowed, the matches marked in those in view: no line out of it is touched for a frame
+    let view = TextView::of(&v.lines).layout(&v.layout).search(&v.search).wrap(v.wrap).sideways(!v.wrap);
     frame.render_stateful_widget(view, body, &mut v.scroll);
     frame.render_widget(v.search.bar(), bar); // "search needle     3 of 17"
 }
@@ -89,6 +93,53 @@ pub struct TextSearch {
     cap: usize,
     found_style: Option<Style>,
     current_style: Style,
+}
+
+/**
+How the view a search is in lays its lines out: what the search needs to
+bring a match into view. Every method that does so takes anything that
+turns into one: `None` for a view that scrolls sideways, `Some(cols)` for
+one that wraps its lines to `cols` columns, and
+`ViewWrap::from(wrap).layout(&layout)` for one that keeps a
+[`TextLayout`].
+*/
+#[derive(Debug, Clone, Copy)]
+pub enum ViewWrap<'a> {
+    /// Lines are not wrapped: a match is brought into view by its line and its columns.
+    Sideways,
+    /// Lines are wrapped to so many columns: the rows above a match are counted each time.
+    Cols(u16),
+    /// As [`Cols`](Self::Cols), the rows kept in the view's [`TextLayout`].
+    Laid(u16, &'a TextLayout),
+}
+
+impl<'a> ViewWrap<'a> {
+    /**
+    With the [`TextLayout`] of the view, if it wraps: the rows above a
+    match are then read off what the view counted, where without it every
+    line above is wrapped again for every typed key and every `n`.
+    */
+    #[must_use]
+    pub fn layout(self, layout: &'a TextLayout) -> Self {
+        match self {
+            Self::Cols(cols) | Self::Laid(cols, _) => Self::Laid(cols, layout),
+            Self::Sideways => Self::Sideways,
+        }
+    }
+
+    /// The columns lines are wrapped to; `None` sideways.
+    fn cols(self) -> Option<u16> {
+        match self {
+            Self::Sideways => None,
+            Self::Cols(cols) | Self::Laid(cols, _) => Some(cols),
+        }
+    }
+}
+
+impl From<Option<u16>> for ViewWrap<'_> {
+    fn from(wrap: Option<u16>) -> Self {
+        wrap.map_or(Self::Sideways, Self::Cols)
+    }
 }
 
 /* ===== TextSearch ========================================================= */
@@ -200,14 +251,15 @@ impl TextSearch {
 
     `wrap` is the text's columns when the view wraps its lines, `None`
     when it scrolls sideways: a wrapped line's rows are counted to find
-    the match's.
+    the match's. With the view's [`TextLayout`] ([`ViewWrap::layout`]) they
+    are counted once, not on every key.
     */
-    pub fn handle_key(
+    pub fn handle_key<'w>(
         &mut self,
         key: KeyEvent,
         lines: &[Line<'_>],
         scroll: &mut Scroll,
-        wrap: Option<u16>,
+        wrap: impl Into<ViewWrap<'w>>,
     ) -> FilterOutcome {
         let outcome = self.filter.handle_key(key);
         if matches!(outcome, FilterOutcome::Changed | FilterOutcome::Cleared) {
@@ -223,7 +275,8 @@ impl TextSearch {
     the search has a capital, as `less -i` is. The current match is the
     first from the view's top line on, and is brought into view.
     */
-    pub fn find(&mut self, lines: &[Line<'_>], scroll: &mut Scroll, wrap: Option<u16>) {
+    pub fn find<'w>(&mut self, lines: &[Line<'_>], scroll: &mut Scroll, wrap: impl Into<ViewWrap<'w>>) {
+        let wrap = wrap.into();
         self.matches.clear();
         self.current = None;
         let needle = self.filter.text();
@@ -235,12 +288,22 @@ impl TextSearch {
             true => needle.to_ascii_lowercase(),
             false => needle.to_string(),
         };
+        // one buffer for every line that needs its text put together or folded
+        let mut text = String::new();
         'lines: for (n, line) in lines.iter().enumerate() {
-            let mut shown = shown(line);
-            if fold {
-                // byte for byte: the ranges stay the shown text's
-                shown.make_ascii_lowercase();
-            }
+            let shown: &str = match (fold, line.spans.as_slice()) {
+                // as it stands: nothing to copy
+                (false, [whole]) => whole.content.as_ref(),
+                _ => {
+                    text.clear();
+                    text.extend(line.spans.iter().map(|s| s.content.as_ref()));
+                    if fold {
+                        // byte for byte: the ranges stay the shown text's
+                        text.make_ascii_lowercase();
+                    }
+                    &text
+                }
+            };
             for (at, found) in shown.match_indices(needle.as_str()) {
                 if self.matches.len() >= self.cap {
                     break 'lines;
@@ -250,8 +313,8 @@ impl TextSearch {
         }
         // a wrapped view's offset counts rows, not lines: from the start then
         let top = match wrap {
-            Some(_) => 0,
-            None => scroll.offset(),
+            ViewWrap::Sideways => scroll.offset(),
+            _ => 0,
         };
         self.current = self
             .matches
@@ -263,12 +326,12 @@ impl TextSearch {
 
     /// To the next match (`delta` 1) or the previous (-1), around the end,
     /// and into view. `false` without a match to step to.
-    pub fn step(
+    pub fn step<'w>(
         &mut self,
         delta: isize,
         lines: &[Line<'_>],
         scroll: &mut Scroll,
-        wrap: Option<u16>,
+        wrap: impl Into<ViewWrap<'w>>,
     ) -> bool {
         if self.matches.is_empty() {
             return false;
@@ -282,7 +345,8 @@ impl TextSearch {
     /// The current match in view: its line, and its columns unless wrapped.
     /// Done by [`find`](Self::find) and [`step`](Self::step); for a view
     /// that changed its wrapping or its width in between.
-    pub fn reveal(&self, lines: &[Line<'_>], scroll: &mut Scroll, wrap: Option<u16>) {
+    pub fn reveal<'w>(&self, lines: &[Line<'_>], scroll: &mut Scroll, wrap: impl Into<ViewWrap<'w>>) {
+        let wrap = wrap.into();
         let Some((n, range)) = self.current() else {
             return;
         };
@@ -294,7 +358,7 @@ impl TextSearch {
             // the lines are not the ones that were searched
             return;
         };
-        let Some(cols) = wrap else {
+        let Some(cols) = wrap.cols() else {
             let (before, found) = (cols_of(before), cols_of(found));
             scroll.reveal(*n, before..before + found);
             return;
@@ -307,10 +371,10 @@ impl TextSearch {
         row ends, so there the line up to the match itself is taken.
         */
         let cols = cols.max(1);
-        let above: usize = lines[..*n]
-            .iter()
-            .map(|l| usize::from(wrap_lines(borrowed(l), cols)))
-            .sum();
+        let above: usize = match wrap {
+            ViewWrap::Laid(_, layout) => layout.rows_before(lines, cols, *n),
+            _ => lines[..*n].iter().map(|l| usize::from(wrap_lines(borrowed(l), cols))).sum(),
+        };
         // past the white space itself, which is not always one byte (a no-break space is two)
         let word_start = before
             .char_indices()
@@ -333,6 +397,10 @@ impl TextSearch {
     [its own](Self::current_style), each over the style the text has
     there. The spans are borrowed and only the lines with a match are cut
     up, so a frame of a large text copies none of it.
+
+    Every line is still gone over, in view or not: a view of a large
+    text takes the search itself ([`TextView::search`](crate::TextView::search))
+    and marks what it draws.
     */
     pub fn marked<'a>(&self, lines: &'a [Line<'_>]) -> Vec<Line<'a>> {
         let mut out: Vec<Line<'a>> = lines.iter().map(borrowed).collect();
@@ -351,6 +419,24 @@ impl TextSearch {
             }
         }
         out
+    }
+
+    /**
+    Line `n` of the text, `line`, for the view: its matches marked as
+    [`marked`](Self::marked) marks them, its spans borrowed. What a
+    [`TextView`](crate::TextView) asks of its [search](crate::TextView::search)
+    for each line in view.
+    */
+    pub fn marked_line<'a>(&self, n: usize, line: &'a Line<'_>) -> Line<'a> {
+        // the matches are in the order of their lines
+        let from = self.matches.partition_point(|(m, _)| *m < n);
+        let of_line = &self.matches[from..];
+        let of_line = &of_line[..of_line.partition_point(|(m, _)| *m == n)];
+        let now = self.current().filter(|(m, _)| *m == n).map(|(_, range)| range);
+        match !of_line.is_empty() && (self.found_style.is_some() || now.is_some()) {
+            true => self.mark(line, of_line, now),
+            false => borrowed(line),
+        }
     }
 
     /**
@@ -414,20 +500,6 @@ impl TextSearch {
 /// The text of `line` as it is shown: its spans, one after another.
 fn shown(line: &Line<'_>) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
-}
-
-/// `line` again, its spans borrowed and not copied.
-fn borrowed<'a>(line: &'a Line<'_>) -> Line<'a> {
-    let spans = line
-        .spans
-        .iter()
-        .map(|s| Span::styled(s.content.as_ref(), s.style))
-        .collect();
-    Line {
-        spans,
-        style: line.style,
-        alignment: line.alignment,
-    }
 }
 
 /// The display columns of `text`, as the lines' columns count.
@@ -820,5 +892,93 @@ mod tests {
         let marked = search.marked(&lines);
         assert!(began.elapsed() < MARK_LIMIT, "{:?}", began.elapsed());
         assert_eq!(marked[0].spans.len(), 20_000 + 2 * 10_000);
+    }
+
+    /// A text of mixed lines, some long enough to wrap, a few with wide characters.
+    fn mixed_text(lines: usize) -> Vec<Line<'static>> {
+        let words = ["needle", "hay", "日本語", "a", "stack of it", "", "x\u{a0}needle", "tail"];
+        (0..lines)
+            .map(|n| {
+                let spans: Vec<Span> = (0..1 + n % 7)
+                    .map(|k| Span::styled(format!("{} ", words[(n * 3 + k * 5) % words.len()]), Style::new().fg(Color::Indexed(k as u8))))
+                    .collect();
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    /// The view over borrowed lines, with a layout and the search, draws what the marked lines drew by themselves.
+    #[test]
+    fn a_view_of_borrowed_lines_draws_the_same() {
+        let lines = mixed_text(300);
+        for (wrap, sideways, numbers) in [(false, false, false), (false, true, true), (true, false, true), (true, false, false)] {
+            let layout = TextLayout::new();
+            let mut scroll = Scroll::new();
+            let mut search = TextSearch::new();
+            search.start();
+            for c in "needle".chars() {
+                search.handle_key(press(KeyCode::Char(c)), &lines, &mut scroll, None);
+            }
+            for round in 0..60 {
+                let (w, h) = (9 + (round * 7) % 40, 3 + round % 9);
+                let cols = wrap.then_some(w);
+                match round % 4 {
+                    0 => _ = search.step(1, &lines, &mut scroll, cols),
+                    1 => _ = scroll.page_down(),
+                    2 => _ = scroll.by_cols(3),
+                    _ => _ = scroll.by(-2),
+                }
+                // the same moves, through the layout: a match is brought to the same row
+                let mut kept = scroll;
+                let before = TextView::new(search.marked(&lines)).wrap(wrap).sideways(sideways).line_numbers(numbers);
+                let after = TextView::of(&lines).layout(&layout).search(&search).wrap(wrap).sideways(sideways).line_numbers(numbers);
+                let wanted = render_stateful_buffer(before, w, h, &mut scroll);
+                let got = render_stateful_buffer(after, w, h, &mut kept);
+                assert_eq!(got, wanted, "wrap {wrap}, sideways {sideways}, round {round}, {w}x{h}");
+                assert_eq!(kept, scroll);
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_is_revealed_the_same_through_a_layout() {
+        let lines = mixed_text(200);
+        let layout = TextLayout::new();
+        for cols in [7u16, 20, 33] {
+            let (mut plain, mut laid) = (Scroll::new(), Scroll::new());
+            plain.window(1000, 10);
+            laid.window(1000, 10);
+            let mut search = TextSearch::new();
+            search.start();
+            for c in "tail".chars() {
+                search.handle_key(press(KeyCode::Char(c)), &lines, &mut plain, Some(cols));
+            }
+            laid.set_offset(plain.offset());
+            for _ in 0..40 {
+                let mut other = search.clone();
+                search.step(1, &lines, &mut plain, Some(cols));
+                other.step(1, &lines, &mut laid, ViewWrap::from(Some(cols)).layout(&layout));
+                assert_eq!(laid.offset(), plain.offset(), "cols {cols}");
+            }
+            assert_eq!(layout.rows_before(&lines, cols, 0), 0);
+            let all: usize = lines.iter().map(|l| usize::from(wrap_lines(borrowed(l), cols))).sum();
+            assert_eq!(layout.rows_before(&lines, cols, lines.len()), all);
+            assert_eq!(layout.rows_before(&lines, cols, usize::MAX), all);
+        }
+        // sideways there is nothing to lay out
+        assert!(matches!(ViewWrap::from(None).layout(&layout), ViewWrap::Sideways));
+    }
+
+    #[test]
+    fn a_line_is_marked_as_the_lines_are() {
+        let lines = mixed_text(80);
+        let mut scroll = Scroll::new();
+        let mut search = searched("a", &lines, &mut scroll);
+        search.step(5, &lines, &mut scroll, None);
+        let all = search.marked(&lines);
+        for (n, line) in lines.iter().enumerate() {
+            assert_eq!(search.marked_line(n, line), all[n], "line {n}");
+        }
+        assert_eq!(search.marked_line(usize::MAX, &lines[0]), borrowed(&lines[0]));
     }
 }

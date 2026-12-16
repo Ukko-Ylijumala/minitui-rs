@@ -80,6 +80,7 @@ Not a framework: there is no app trait and no run loop. Each app keeps its own e
     - `key(key)`: ↑ ↓ Home End, PgUp / PgDn by the rows of the last draw less one, never past the end (so ↑ moves at once); `key_with(key, KeyModifiers::SHIFT)` for a detail pane beside a list
     - sideways too: `window_cols(width, cols)` keeps the widest line's end at the right edge at the furthest; `key_sideways(key)` moves ← → by half the width, apart from `key` since many apps take ← for going back; `reveal(line, cols)` brings a search's match into view, a third of the way down the page
 - **TextView**: text in a `Scroll`ed view, optionally word-wrapped (scrolling by wrapped rows); only the lines in view are handed to the renderer; `lines a–b of N` in the bottom border when it overflows
+    - `TextView::of(&lines)` for a text the app keeps (a file in a viewer): the lines borrowed, `.layout(&layout)` a `TextLayout` that keeps the wrapped rows and the widest line between frames, `.search(&search)` the matches marked in the lines in view only
     - `sideways(true)`: lines wider than the view scroll sideways instead of being cut, by display columns (a wide character cut in two shows as spaces), with no limit on a line's length; the border adds `cols a–b of N`
     - `line_numbers(true)`: the lines numbered in a dim gutter that stays put sideways; a wrapped line is numbered on its first row
 - **TextSearch**: a search in the text of such a view, as `less` has it

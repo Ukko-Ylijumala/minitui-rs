@@ -21,11 +21,12 @@ than any terminal (a minified file), and number its lines in a gutter
 that stays put; wp-scanner's file viewer was the first user.
 */
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Paragraph, StatefulWidget, Widget, Wrap};
@@ -33,7 +34,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::list::page_step;
 use crate::text::skip_cols;
-use crate::{NavOutcome, range_label};
+use crate::{NavOutcome, TextSearch, range_label};
 
 /* ===== consts and statics ================================================= */
 
@@ -111,16 +112,78 @@ let view = TextView::new(conf).block(Block::bordered().title(" wg0.conf "));
 frame.render_stateful_widget(view, frame.area(), scroll);
 # }
 ```
+
+A text of many lines that the app keeps, a file in a viewer: the view
+borrows the lines ([`TextView::of`]) and only those in view are touched for
+a frame, given a [`TextLayout`] to keep what is worked out of all of them.
+
+```no_run
+# use ratatui::Frame;
+# use ratatui::text::Line;
+use minitui::{Scroll, TextLayout, TextSearch, TextView};
+
+struct Viewer {
+    lines: Vec<Line<'static>>,
+    /// a new one with a new text
+    layout: TextLayout,
+    scroll: Scroll,
+    search: TextSearch,
+}
+
+# fn draw(frame: &mut Frame, v: &mut Viewer) {
+let view = TextView::of(&v.lines).layout(&v.layout).search(&v.search).wrap(true);
+frame.render_stateful_widget(view, frame.area(), &mut v.scroll);
+# }
+```
 */
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct TextView<'a> {
-    text: Text<'a>,
+    lines: ViewLines<'a>,
+    /// What is kept of the whole text between frames.
+    layout: Option<&'a TextLayout>,
+    /// Whose matches are marked in the lines in view.
+    search: Option<&'a TextSearch>,
     wrap: bool,
     sideways: bool,
     numbers: bool,
     number_style: Style,
     chrome: Chrome<'a>,
+}
+
+/// The text of a [`TextView`]: its own, or the app's.
+#[derive(Debug, Clone)]
+enum ViewLines<'a> {
+    Own(Text<'a>),
+    Of(&'a [Line<'a>]),
+}
+
+/**
+What a [`TextView`] works out of all of a text's lines, kept between
+frames: the rows each line takes wrapped to the view's width, and the
+widest line's columns. Without one the view counts both again on every
+frame, which for a text of tens of thousands of lines is most of the
+frame (wrapping 30,000 lines takes some 75 ms).
+
+One for one text. A change of the number of lines or of the width is seen
+and counted again; any other change of the text is not:
+[`clear`](Self::clear) it then, or start a new one. A
+[`TextSearch`] takes it too ([`ViewWrap::layout`](crate::ViewWrap::layout)),
+for the rows above a match in a wrapped view.
+*/
+#[derive(Debug, Default, Clone)]
+pub struct TextLayout {
+    wrapped: RefCell<WrappedRows>,
+    /// The number of lines measured, and the widest one's columns.
+    widest: Cell<Option<(usize, usize)>>,
+}
+
+/// The rows of a text's lines wrapped to `cols`.
+#[derive(Debug, Default, Clone)]
+struct WrappedRows {
+    cols: u16,
+    /// For each line, the rows through its last one.
+    ends: Vec<usize>,
 }
 
 /**
@@ -396,18 +459,100 @@ impl Scroll {
     }
 }
 
+/* ===== TextLayout ========================================================= */
+
+impl TextLayout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget what was counted: the text changed.
+    pub fn clear(&self) {
+        self.wrapped.borrow_mut().ends.clear();
+        self.widest.set(None);
+    }
+
+    /**
+    The rows `lines` take above line `n`, each wrapped to `cols` columns
+    as a [`TextView`] wraps it. Counted for all the lines the first time,
+    and when their number or `cols` changed.
+    */
+    pub fn rows_before(&self, lines: &[Line<'_>], cols: u16, n: usize) -> usize {
+        self.with_ends(lines, cols, |ends| ends[..n.min(ends.len())].last().copied().unwrap_or(0))
+    }
+
+    /// For each of `lines`, the rows through its last one when wrapped to `cols`: counted if they are not.
+    fn with_ends<R>(&self, lines: &[Line<'_>], cols: u16, read: impl FnOnce(&[usize]) -> R) -> R {
+        let cols = cols.max(1);
+        let mut wrapped = self.wrapped.borrow_mut();
+        if wrapped.cols != cols || wrapped.ends.len() != lines.len() {
+            let mut rows = 0;
+            wrapped.cols = cols;
+            wrapped.ends.clear();
+            wrapped.ends.extend(lines.iter().map(|line| {
+                rows += wrapped_rows(line, cols);
+                rows
+            }));
+        }
+        read(&wrapped.ends)
+    }
+
+    /// The columns of the widest of `lines`: measured if they are not.
+    fn widest(&self, lines: &[Line<'_>]) -> usize {
+        match self.widest.get() {
+            Some((len, widest)) if len == lines.len() => widest,
+            _ => {
+                let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+                self.widest.set(Some((lines.len(), widest)));
+                widest
+            }
+        }
+    }
+}
+
 /* ===== TextView =========================================================== */
 
 impl<'a> TextView<'a> {
     pub fn new(text: impl Into<Text<'a>>) -> Self {
+        Self::over(ViewLines::Own(text.into()))
+    }
+
+    /**
+    A view of lines the app keeps, borrowed: none is copied or moved for a
+    frame, and only those in view are looked at (with a
+    [`layout`](Self::layout); without one every line is still measured).
+    */
+    pub fn of(lines: &'a [Line<'a>]) -> Self {
+        Self::over(ViewLines::Of(lines))
+    }
+
+    fn over(lines: ViewLines<'a>) -> Self {
         Self {
-            text: text.into(),
+            lines,
+            layout: None,
+            search: None,
             wrap: false,
             sideways: false,
             numbers: false,
             number_style: Style::new().dim(),
             chrome: Chrome::default(),
         }
+    }
+
+    /// What is counted of the whole text, kept between frames in `layout`: see [`TextLayout`].
+    pub fn layout(mut self, layout: &'a TextLayout) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /**
+    Mark the matches of `search` in the lines in view, as
+    [`TextSearch::marked`] marks them in all the lines: the text is given
+    as it is, and no line out of view is touched.
+    */
+    pub fn search(mut self, search: &'a TextSearch) -> Self {
+        self.search = Some(search);
+        self
     }
 
     /// Word-wrap the lines to the width (scrolling then goes by wrapped rows).
@@ -464,14 +609,26 @@ impl StatefulWidget for TextView<'_> {
 
     fn render(self, area: Rect, buf: &mut Buffer, scroll: &mut Scroll) {
         let inner = self.chrome.inner(area);
-        let mut text = self.text;
-        let len = text.lines.len();
+        let (lines, style, alignment): (&[Line], Style, Option<Alignment>) = match &self.lines {
+            ViewLines::Own(text) => (&text.lines, text.style, text.alignment),
+            ViewLines::Of(lines) => (lines, Style::new(), None),
+        };
+        let len = lines.len();
         let gutter = match self.numbers {
             true => u16::try_from(number_cols(len) + GUTTER_GAP).unwrap_or(u16::MAX).min(inner.width),
             false => 0,
         };
         let body = Rect { x: inner.x + gutter, width: inner.width - gutter, ..inner };
         let rows = usize::from(body.height);
+        // what is counted of all the lines: kept by the app's layout, or for this frame only
+        let this_frame = TextLayout::new();
+        let layout = self.layout.unwrap_or(&this_frame);
+        // a line in view as it is drawn: its spans borrowed, the search's matches marked
+        let drawn = |n: usize| match self.search {
+            Some(search) => search.marked_line(n, &lines[n]),
+            None => borrowed(&lines[n]),
+        };
+        let in_view = |shown: Range<usize>| Text { lines: shown.map(drawn).collect(), style, alignment };
         // (line, row) of each line number in view
         let mut numbered: Vec<(usize, u16)> = Vec::new();
         /*
@@ -481,43 +638,39 @@ impl StatefulWidget for TextView<'_> {
         to read at that width; the lines are cut at the edge instead.
         */
         if self.wrap && body.width >= MIN_WRAP_COLS {
-            // each line wraps on its own: its rows, to find the lines in view
-            let width = body.width.max(1);
-            let counts: Vec<usize> = text.lines.iter().map(|l| wrapped_rows(l, width)).collect();
-            let shown = scroll.window(counts.iter().sum(), rows);
-            scroll.window_cols(0, body.width.into());
-            let (mut first, mut skip) = (0, shown.start);
-            while first < len && skip >= counts[first] {
-                skip -= counts[first];
-                first += 1;
-            }
-            // from the first line in view, as many as reach the bottom
-            let mut end = first;
-            let mut row = 0;
-            while end < len && row < skip + rows {
-                if row >= skip {
-                    numbered.push((end, to_u16(row - skip)));
+            // each line wraps on its own: by its rows, the lines in view
+            let (shown, skip) = layout.with_ends(lines, body.width, |ends| {
+                let window = scroll.window(ends.last().copied().unwrap_or(0), rows);
+                // the first line that ends below the top row, and the rows of it above that
+                let first = ends.partition_point(|end| *end <= window.start);
+                let mut top = first.checked_sub(1).map_or(0, |above| ends[above]);
+                let skip = window.start - top;
+                // from there, as many as reach the bottom
+                let mut end = first;
+                while end < len && top < window.start + rows {
+                    if top >= window.start {
+                        numbered.push((end, to_u16(top - window.start)));
+                    }
+                    top = ends[end];
+                    end += 1;
                 }
-                row += counts[end];
-                end += 1;
-            }
-            text.lines.truncate(end);
-            text.lines.drain(..first);
+                (first..end, skip)
+            });
+            scroll.window_cols(0, body.width.into());
             self.chrome.render(area, buf, scroll);
             // under a line's rows, a u16: only a line wrapped past 65535 rows stops short
             let offset = to_u16(skip);
-            Paragraph::new(text).wrap(Wrap { trim: false }).scroll((offset, 0)).render(body, buf);
+            Paragraph::new(in_view(shown)).wrap(Wrap { trim: false }).scroll((offset, 0)).render(body, buf);
         } else {
             // the widest of all the lines, not only those in view: the offset stays as the view moves
             let widest = match self.sideways {
-                true => text.lines.iter().map(Line::width).max().unwrap_or(0),
+                true => layout.widest(lines),
                 false => 0,
             };
             // only the lines in view are handed on
             let shown = scroll.window(len, rows);
-            text.lines.truncate(shown.end);
-            text.lines.drain(..shown.start);
             numbered.extend((shown.start..shown.end).zip(0..));
+            let mut text = in_view(shown);
             let cols = scroll.window_cols(widest, body.width.into());
             if cols.start > 0 {
                 text.lines = text.lines.into_iter().map(|l| skip_cols(l, cols.start)).collect();
@@ -542,9 +695,13 @@ fn number_cols(len: usize) -> usize {
 
 /// The rows `line` takes word-wrapped to `width`, as `Paragraph` wraps it; its spans borrowed, not copied.
 fn wrapped_rows(line: &Line<'_>, width: u16) -> usize {
-    let spans: Vec<Span> = line.spans.iter().map(|s| Span::styled(s.content.as_ref(), s.style)).collect();
-    let borrowed = Line { style: line.style, alignment: line.alignment, spans };
-    Paragraph::new(borrowed).wrap(Wrap { trim: false }).line_count(width)
+    Paragraph::new(borrowed(line)).wrap(Wrap { trim: false }).line_count(width)
+}
+
+/// `line` again, its spans borrowed and not copied.
+pub(crate) fn borrowed<'a>(line: &'a Line<'_>) -> Line<'a> {
+    let spans = line.spans.iter().map(|s| Span::styled(s.content.as_ref(), s.style)).collect();
+    Line { spans, style: line.style, alignment: line.alignment }
 }
 
 fn to_u16(n: usize) -> u16 {
@@ -901,5 +1058,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_layout_counts_once_and_again_when_asked() {
+        let lines: Vec<Line> = ["one two three four", "five", "six seven eight nine ten"].map(Line::raw).to_vec();
+        let layout = TextLayout::new();
+        assert_eq!(layout.rows_before(&lines, 10, 2), 3);
+        assert_eq!(layout.widest(&lines), 24);
+        // another width, another number of lines: seen
+        assert_eq!(layout.rows_before(&lines, 5, 2), 5);
+        assert_eq!(layout.rows_before(&lines[..1], 10, 1), 2);
+        assert_eq!(layout.widest(&lines[..2]), 18);
+        // other lines of the same number are not: the app says so
+        let other: Vec<Line> = ["x", "y", "a line that is the widest of them by far"].map(Line::raw).to_vec();
+        assert_eq!(layout.rows_before(&lines, 10, 2), 3);
+        assert_eq!(layout.rows_before(&other, 10, 2), 3, "kept");
+        layout.clear();
+        assert_eq!(layout.rows_before(&other, 10, 2), 2);
+        assert_eq!(layout.widest(&other), 40);
+        assert_eq!(TextLayout::new().rows_before(&[], 10, 5), 0);
     }
 }
