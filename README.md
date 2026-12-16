@@ -158,7 +158,7 @@ git = "https://github.com/Ukko-Ylijumala/minitui-rs"
 version = "0.1"
 ```
 
-Releases are tagged `vX.Y.Z`; use `tag = "v0.1.16"` instead of `version` to pin one exactly.
+Releases are tagged `vX.Y.Z`; use `tag = "v0.1.17"` instead of `version` to pin one exactly.
 
 Features: `log` adds `LogSink`, a backend for the `log` crate (`features = ["log"]`); `local` turns on [timesince](https://github.com/Ukko-Ylijumala/timesince-rs)'s feature of that name, the system's time zone for a log's times (`UtcOffset::local()`, Unix).
 
@@ -289,6 +289,10 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## Version History
 
+- 0.1.17: A frame of a large text by its view
+    - `TextView::of(&lines)`, `TextLayout`, `TextView::layout` / `search`: a file kept by the app is borrowed, what is counted of all its lines (wrapped rows, the widest) is kept between frames, and a search's matches are marked in the lines in view. 30,000 lines wrapped: 40 ms a frame to 0.1 ms
+    - `ViewWrap`: what a `TextSearch` is told of its view; `None` and `Some(cols)` as before, `.layout(&layout)` to read a wrapped match's row off the layout (a typed key: 41 ms to 1 ms); `TextSearch::marked_line`
+    - `Stamp::format_at` in one step; `TimeChart` draws and scales only the points on its axis
 - 0.1.16: Fixes from an audit
     - `TextSearch`: no panic in a wrapped view when a match follows a no-break or other wide space; `marked` walks a line's matches and spans together (10,000 matches in 100,000 spans: 1.7 s to 1.7 ms a frame)
     - `ellipsize_start`, `ellipsize_end`, `fit_line`: never wider than asked, by whole grapheme clusters (an emoji with a variation selector is two columns, one piece); tab stops in `Visible` and the stderr capture by the same measure
