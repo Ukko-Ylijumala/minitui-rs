@@ -49,6 +49,8 @@ const INDICATOR_CHROME: usize = 4;
 const GUTTER_GAP: usize = 1;
 /// A line brought into view ([`Scroll::reveal`]) lands this far down the page: a third.
 const REVEAL_DIV: usize = 3;
+/// The narrowest text area a [`TextView`] wraps in; see its render.
+const MIN_WRAP_COLS: u16 = 3;
 
 /* ===== types ============================================================== */
 
@@ -258,13 +260,13 @@ impl Scroll {
     pub fn reveal(&mut self, line: usize, cols: Range<usize>) -> NavOutcome {
         let before = (self.offset, self.col);
         let rows = self.rows.max(1);
-        if !(self.offset..self.offset + rows).contains(&line) {
+        if !(self.offset..self.offset.saturating_add(rows)).contains(&line) {
             self.offset = line.saturating_sub(rows / REVEAL_DIV);
         }
         let shown = self.cols.max(1);
         if cols.start < self.col {
             self.col = cols.start;
-        } else if cols.end > self.col + shown {
+        } else if cols.end > self.col.saturating_add(shown) {
             self.col = cols.end.saturating_sub(shown).min(cols.start);
         }
         match (self.offset, self.col) == before {
@@ -360,7 +362,9 @@ impl Scroll {
     [`Scroll::window`], for a title; `None` when it all fit.
     */
     pub fn label(&self, what: &str) -> Option<String> {
-        let shown = self.offset..(self.offset + self.rows).min(self.len);
+        // an offset set past the end stands until the next window(): the label is of the last page then
+        let offset = self.offset.min(self.max_offset());
+        let shown = offset..(offset + self.rows).min(self.len);
         self.overflows().then(|| range_label(what, shown, self.len))
     }
 
@@ -369,7 +373,8 @@ impl Scroll {
     [`Scroll::window_cols`], for a title; `None` when every line fit.
     */
     pub fn label_cols(&self, what: &str) -> Option<String> {
-        let shown = self.col..(self.col + self.cols).min(self.width);
+        let col = self.col.min(self.max_col());
+        let shown = col..(col + self.cols).min(self.width);
         self.overflows_sideways().then(|| range_label(what, shown, self.width))
     }
 
@@ -469,7 +474,13 @@ impl StatefulWidget for TextView<'_> {
         let rows = usize::from(body.height);
         // (line, row) of each line number in view
         let mut numbered: Vec<(usize, u16)> = Vec::new();
-        if self.wrap {
+        /*
+        Not under three columns: ratatui's word wrapper (ratatui-widgets
+        0.3.2) writes a cell past a two-column area for a narrow character
+        before two wide ones, which is a panic in the draw. There is nothing
+        to read at that width; the lines are cut at the edge instead.
+        */
+        if self.wrap && body.width >= MIN_WRAP_COLS {
             // each line wraps on its own: its rows, to find the lines in view
             let width = body.width.max(1);
             let counts: Vec<usize> = text.lines.iter().map(|l| wrapped_rows(l, width)).collect();
@@ -646,7 +657,7 @@ impl Chrome<'_> {
 mod tests {
     use super::*;
 
-    use crate::buffer_rows;
+    use crate::{buffer_rows, render_stateful_buffer};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
@@ -858,5 +869,37 @@ mod tests {
             .render(buf.area, &mut buf, &mut s);
         assert_eq!(s.offset(), 8);
         assert_eq!(buffer_rows(&buf), ["┌───┐", "│r8 │", "│r9 │", "└───┘"]);
+    }
+
+    #[test]
+    fn an_offset_past_the_end_before_the_next_frame() {
+        let mut scroll = Scroll::new();
+        scroll.window(100, 10);
+        scroll.window_cols(200, 40);
+        scroll.set_offset(usize::MAX);
+        scroll.set_col(usize::MAX);
+        assert_eq!(scroll.label("lines").as_deref(), Some("lines 91–100 of 100"));
+        assert_eq!(scroll.label_cols("cols").as_deref(), Some("cols 161–200 of 200"));
+        scroll.reveal(5, 3..9);
+        assert_eq!((scroll.offset(), scroll.col()), (2, 3));
+        scroll.set_offset(usize::MAX);
+        scroll.set_col(usize::MAX - 1);
+        scroll.reveal(usize::MAX, usize::MAX - 1..usize::MAX);
+        assert_eq!(scroll.window(100, 10), 90..100);
+    }
+
+    #[test]
+    fn wrapped_text_in_a_view_too_narrow_to_wrap() {
+        // ratatui's wrapper writes past a two-column area for these; every width has to draw
+        for text in ["a日本", "aaa日本語", "x🙂🙂"] {
+            for width in 0..8 {
+                for numbers in [false, true] {
+                    let view = TextView::new(text).wrap(true).line_numbers(numbers);
+                    render_stateful_buffer(view, width, 3, &mut Scroll::new());
+                    let block = TextView::new(text).wrap(true).block(Block::bordered());
+                    render_stateful_buffer(block, width, 4, &mut Scroll::new());
+                }
+            }
+        }
     }
 }
