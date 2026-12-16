@@ -36,7 +36,7 @@ use std::time::Duration;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::{Errno, ioctl_fionbio};
 use rustix::stdio::dup2_stderr;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use crate::terminal::lock;
 use crate::{LogBuffer, LogLevel};
@@ -53,6 +53,8 @@ const CHUNK: usize = 16 * 1024;
 /// A line longer than this is cut into several: a stream that never ends a
 /// line must not grow without bound.
 const LINE_CAP: usize = 16 * 1024;
+/// How much [`discard`] reads at a time.
+const DISCARD_CHUNK: usize = 1024;
 /// The columns between tab stops, as a terminal has them.
 const TAB_COLS: usize = 8;
 /**
@@ -99,6 +101,8 @@ enum Seq {
     Csi,
     /// `ESC ] … BEL` or `… ESC \`: titles, hyperlinks.
     Osc,
+    /// After an ESC and its intermediate bytes (`ESC ( B`): the final byte ends it.
+    EscapeMore,
     /// After an ESC inside an OSC: its closing `ESC \`.
     OscEscape,
 }
@@ -119,7 +123,14 @@ pub(crate) fn start(log: Arc<LogBuffer>, level: LevelFn) -> Result<()> {
     let (finished, done) = channel();
     let reader = thread::Builder::new()
         .name(THREAD_NAME.into())
-        .spawn(move || read_loop(from_stderr, stopped, &log, level, finished))?;
+        .spawn(move || {
+            let left_open = read_loop(from_stderr, stopped, &log, level, finished);
+            // the log is the app's again: nothing more goes into it from here
+            drop(log);
+            if let Some(pipe) = left_open {
+                discard(pipe);
+            }
+        })?;
     // a failure drops `stop`, which ends the reader
     dup2_stderr(&to_reader)?;
     *lock(&CAPTURE) = Some(Capture {
@@ -151,8 +162,18 @@ pub(crate) fn stop() {
 
 /* ===== the reader ========================================================= */
 
-/// The reader thread: `pipe` into `log` line by line, until `stopped` hangs up.
-fn read_loop(mut pipe: PipeReader, stopped: PipeReader, log: &LogBuffer, level: LevelFn, _finished: Sender<()>) {
+/**
+The reader thread: `pipe` into `log` line by line, until `stopped` hangs up.
+The pipe comes back while it may still have a writer (see [`discard`]);
+`finished` is dropped first, which is what the teardown waits for.
+*/
+fn read_loop(
+    mut pipe: PipeReader,
+    stopped: PipeReader,
+    log: &LogBuffer,
+    level: LevelFn,
+    finished: Sender<()>,
+) -> Option<PipeReader> {
     let mut lines = Lines::default();
     let mut chunk = vec![0u8; CHUNK];
     let mut emit = |line: String| log.push_quiet(level(&line), line);
@@ -168,11 +189,44 @@ fn read_loop(mut pipe: PipeReader, stopped: PipeReader, log: &LogBuffer, level: 
         };
         // after `stopped`, too: what was written before stderr went back is in the pipe
         let open = drain(&mut pipe, &mut chunk, &mut lines, &mut emit);
-        if stopping || !open {
+        if !open {
+            lines.flush(&mut emit);
+            return None;
+        }
+        if stopping {
             break;
         }
     }
     lines.flush(&mut emit);
+    drop(finished);
+    Some(pipe)
+}
+
+/**
+Read `pipe` to its end and keep nothing. A child process that was started
+under the capture has the pipe as its stderr for as long as it lives: with
+the read end closed its next line there would be a `SIGPIPE`, which kills
+it. So the read end stays open, on this thread, until every writer is gone;
+a child that never exits keeps the thread, asleep.
+*/
+fn discard(mut pipe: PipeReader) {
+    let mut chunk = [0u8; DISCARD_CHUNK];
+    loop {
+        let mut fds = [PollFd::new(&pipe, PollFlags::IN)];
+        match poll(&mut fds, None) {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(_) => return,
+        }
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 /// Read `pipe` until it has no more for now; false once every write end is closed.
@@ -225,27 +279,30 @@ fn clean(bytes: &[u8]) -> String {
     let start = bytes.iter().rposition(|&b| b == b'\r').map_or(0, |at| at + 1);
     let text = String::from_utf8_lossy(&bytes[start..]);
     let mut out = String::with_capacity(text.len());
-    let (mut seq, mut col) = (Seq::Text, 0usize);
+    // `col` is the column `out[plain..]` starts in: text is measured whole, not by its chars
+    let (mut seq, mut col, mut plain) = (Seq::Text, 0usize, 0usize);
     for c in text.chars() {
         seq = match (seq, c) {
             (Seq::Text, ESC) => Seq::Escape,
             (Seq::Text, '\t') => {
+                col += out[plain..].width();
                 let to = TAB_COLS - col % TAB_COLS;
                 out.extend(iter::repeat_n(' ', to));
-                col += to;
+                (col, plain) = (col + to, out.len());
                 Seq::Text
             }
             (Seq::Text, c) => {
                 if !c.is_control() {
                     out.push(c);
-                    col += c.width().unwrap_or(0);
                 }
                 Seq::Text
             }
             (Seq::Escape, '[') => Seq::Csi,
             (Seq::Escape, ']') => Seq::Osc,
-            // a two-character sequence
-            (Seq::Escape, _) => Seq::Text,
+            // an intermediate byte: `ESC ( B`, a character set, has its final byte to come
+            (Seq::Escape | Seq::EscapeMore, ' '..='/') => Seq::EscapeMore,
+            // a two-character sequence, or the final byte of a longer one
+            (Seq::Escape | Seq::EscapeMore, _) => Seq::Text,
             (Seq::Csi, '@'..='~') => Seq::Text,
             (Seq::Csi, _) => Seq::Csi,
             (Seq::Osc, BEL) => Seq::Text,
@@ -274,7 +331,7 @@ pub(crate) mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use crate::Echo;
@@ -374,6 +431,27 @@ pub(crate) mod tests {
         assert_eq!(messages(&log), [(LogLevel::Info, "before the child is done".to_string())]);
     }
 
+    /// The child's stderr is the capture's pipe: a line it writes after the capture is gone must not kill it.
+    #[test]
+    fn a_child_that_writes_after_the_teardown_lives() {
+        let _serial = lock(&TEST_LOCK);
+        let _terminal = FakeTerminal::new();
+        let log = Arc::new(LogBuffer::new(100));
+
+        start(log.clone(), LogLevel::of_line).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "sleep 0.3; echo late 1>&2 && echo more 1>&2 && echo survived"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        stop();
+        let out = child.wait_with_output().unwrap();
+
+        assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "survived\n");
+        assert!(messages(&log).is_empty(), "what it wrote went nowhere");
+    }
+
     #[test]
     fn a_capture_never_echoes() {
         let _serial = lock(&TEST_LOCK);
@@ -424,5 +502,8 @@ pub(crate) mod tests {
         assert_eq!(clean(b"caf\xe9"), "caf\u{fffd}");
         assert_eq!(cleaned("trailing   \t"), "trailing");
         assert_eq!(cleaned("\x1b[2K\r"), "");
+        assert_eq!(cleaned("\x1b[31merror\x1b(B\x1b[m: tput sgr0"), "error: tput sgr0", "a three-byte escape");
+        assert_eq!(cleaned("a\x1b)0b\x1b#8c\x1bMd\x1b%Ge"), "abcde");
+        assert_eq!(cleaned("\u{26a0}\u{fe0f}\tx"), "\u{26a0}\u{fe0f}      x", "two columns, as it is shown");
     }
 }
