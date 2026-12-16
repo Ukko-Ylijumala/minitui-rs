@@ -32,6 +32,8 @@ use strum::IntoStaticStr;
 /* ===== consts and statics ================================================= */
 
 static BINARY: &str = "binary data";
+/// As much of a file's start as any of [`MAGIC`] takes, and then some.
+const MAGIC_HEAD: usize = 16;
 /// What a binary file's first bytes say it is, the longest magic first
 /// where one begins another.
 static MAGIC: &[(&[u8], &str)] = &[
@@ -179,17 +181,27 @@ impl FileRead {
     Read `from` up to the cap. Whether there was more is asked of the read
     itself, by one byte past the cap, and not of a size taken earlier: a
     file that grew since is cut and says so.
+
+    The start is read first, as far as the probe looks: a binary file is
+    named by it, and the megabyte after it is not read to be thrown away.
     */
     pub fn read(&self, from: impl Read) -> io::Result<FileContent> {
-        let mut raw: Vec<u8> = Vec::new();
-        from.take(self.cap.saturating_add(1)).read_to_end(&mut raw)?;
         let cap = usize::try_from(self.cap).unwrap_or(usize::MAX);
+        let mut from = from.take(self.cap.saturating_add(1));
+        let mut raw: Vec<u8> = Vec::new();
+        if self.probe > 0 {
+            // what tells a kind apart may be longer than a short probe
+            let head = u64::try_from(self.probe.max(MAGIC_HEAD)).unwrap_or(u64::MAX);
+            from.by_ref().take(head).read_to_end(&mut raw)?;
+            let seen = &raw[..raw.len().min(cap)];
+            if seen[..seen.len().min(self.probe)].contains(&0) {
+                return Ok(FileContent::Binary { kind: magic_kind(seen) });
+            }
+        }
+        from.read_to_end(&mut raw)?;
         let cut = raw.len() > cap;
         raw.truncate(cap);
-        Ok(match raw[..raw.len().min(self.probe)].contains(&0) {
-            true => FileContent::Binary { kind: magic_kind(&raw) },
-            false => FileContent::Text(FileText { raw, cut }),
-        })
+        Ok(FileContent::Text(FileText { raw, cut }))
     }
 }
 
@@ -405,5 +417,32 @@ mod tests {
         assert_eq!(NotRegular::Fifo.name(), "a FIFO");
         assert_eq!(NotRegular::Fifo.to_string(), "a FIFO, not a regular file");
         remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_binary_file_is_read_no_further_than_the_probe() {
+        // a megabyte behind a NUL: named by its start, the rest left where it is
+        let mut body = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        body.resize(1 << 20, 7);
+        let mut left = body.as_slice();
+        let content = FileRead::new().read(&mut left).unwrap();
+        assert_eq!(content, FileContent::Binary { kind: "ELF executable" });
+        assert_eq!(body.len() - left.len(), FileRead::PROBE);
+        // a probe shorter than what tells the kind still tells it
+        assert_eq!(FileRead::new().probe(2).read(b"\x00asm\x01\x00\x00\x00".as_slice()).unwrap(), FileRead::new().read(b"\x00asm\x01\x00\x00\x00".as_slice()).unwrap());
+        // a text is read whole, to the cap and one byte to see it was cut
+        let text = b"line\n".repeat(1000);
+        let mut left = text.as_slice();
+        let FileContent::Text(read) = FileRead::new().cap(100).read(&mut left).unwrap() else {
+            panic!("a text");
+        };
+        assert!(read.cut && read.raw == text[..100]);
+        assert_eq!(text.len() - left.len(), 101);
+        for (cap, probe) in [(0, 8), (3, 8), (8, 3), (5000, 0), (5000, 9000)] {
+            let whole = FileRead::new().cap(cap).probe(probe).read(text.as_slice()).unwrap();
+            let FileContent::Text(read) = whole else { panic!("a text") };
+            assert_eq!(read.raw, text[..(cap as usize).min(text.len())], "cap {cap}, probe {probe}");
+            assert_eq!(read.cut, text.len() > cap as usize);
+        }
     }
 }
