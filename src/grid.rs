@@ -341,6 +341,11 @@ impl StatefulWidget for GridTable<'_> {
             }
             None => (self.rows.len(), state.cursor.window(self.rows.len(), body.into())),
         };
+        // the cursor has a row in view whatever the room: with none for it, none is shown or counted
+        let shown = match body {
+            0 => shown.start..shown.start,
+            _ => shown,
+        };
         let skip: usize = match self.len {
             Some(_) => 0,
             None => shown.start,
@@ -358,7 +363,7 @@ impl StatefulWidget for GridTable<'_> {
         if let Some(block) = self.block {
             let label = self
                 .indicator
-                .filter(|_| len > usize::from(body))
+                .filter(|_| body > 0 && len > usize::from(body))
                 .map(|what| range_label(what, shown.clone(), len));
             with_notes(block, label, lanes.hidden(), self.note_style).render(area, buf);
         }
@@ -653,5 +658,16 @@ mod tests {
         assert_eq!(grid.measure(&mut state), 9 + 1 + 6);
         let buf = render_stateful_buffer(grid, 16, 2, &mut state);
         assert_eq!(buffer_rows(&buf), ["address   sent ▼", "10.0.0.1      12"]);
+    }
+
+    #[test]
+    fn room_for_the_header_only() {
+        let columns = columns();
+        let mut state = GridState::new();
+        state.cursor.select(Some(5));
+        let buf = render_stateful_buffer(table(&columns, many()).indicator("rows"), 24, 3, &mut state);
+        let rows = buffer_rows(&buf);
+        assert!(!rows[2].contains(" of "), "it counts rows it does not show: {rows:?}");
+        assert_eq!(state.cursor.selected(), Some(5));
     }
 }

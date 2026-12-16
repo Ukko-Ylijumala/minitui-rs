@@ -379,9 +379,12 @@ impl Toast {
         Some((msg.level, &msg.text))
     }
 
-    /// Until the message lapses, for the event loop's poll timeout.
+    /// Until the message lapses, for the event loop's poll timeout: `None`
+    /// with no message to wait for, a lapsed one included (which stays until
+    /// the next is shown, and would have the loop spin on a wait of zero).
     pub fn remaining(&self) -> Option<Duration> {
-        remaining(self.msg.as_ref()?.since, self.ttl)
+        let msg = self.msg.as_ref().filter(|m| alive(m.since, self.ttl))?;
+        remaining(msg.since, self.ttl)
     }
 
     /// The message with a space either side, in its level's style.
@@ -446,7 +449,12 @@ impl<T> Prompt<T> {
         self.live().map(|a| &a.what)
     }
 
-    /// Until the question lapses, for the event loop's poll timeout.
+    /**
+    Until the question lapses, for the event loop's poll timeout. A lapsed
+    question is still there until a key takes it down, and answers zero:
+    a loop that waits this long must ask [`pending`](Self::pending) first
+    (`prompt.pending().and(prompt.remaining())`), or it spins.
+    */
     pub fn remaining(&self) -> Option<Duration> {
         remaining(self.asked.as_ref()?.since, self.ttl)
     }
@@ -653,8 +661,10 @@ mod tests {
         let mut toast = Toast::new().ttl(Duration::from_secs(5));
         toast.notice("done");
         assert!(toast.get().is_some());
+        assert!(toast.remaining().is_some_and(|left| left > Duration::ZERO && left <= Duration::from_secs(5)));
         toast.msg.as_mut().unwrap().since = Instant::now() - LONG_AGO;
         assert_eq!(toast.get(), None);
+        assert_eq!(toast.remaining(), None, "nothing to wait for: a wait of zero spins the loop");
         toast.clear();
         assert_eq!(toast.remaining(), None);
     }

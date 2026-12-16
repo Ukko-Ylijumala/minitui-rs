@@ -19,7 +19,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
-use crate::hbar;
+use crate::{Cut, fit_line, hbar};
 
 /* ===== consts and statics ================================================= */
 
@@ -151,7 +151,8 @@ impl<'a> Gauge<'a> {
     /// A gauge of `share`, 0 to 1 (clamped); `None` for one that isn't known.
     pub fn new(share: impl Into<Option<f64>>) -> Self {
         Self {
-            share: share.into().filter(|s| !s.is_nan()).map(|s| s.clamp(0.0, 1.0)),
+            // and 0.0 added: a negative zero is within the clamp, and would show as `-0.0%`
+            share: share.into().filter(|s| !s.is_nan()).map(|s| s.clamp(0.0, 1.0) + 0.0),
             label: None,
             text: None,
             percent: None,
@@ -256,8 +257,10 @@ impl<'a> Gauge<'a> {
 
         let mut spans: Vec<Span<'a>> = Vec::with_capacity(8);
         if let Some((label, cols)) = &self.label {
+            // cut to its column: the bar is sized for that, and a stack of gauges stays in line
+            let label = fit_line(Line::from(label.clone()), *cols, Cut::End);
             let pad = cols.saturating_sub(label.width());
-            spans.push(label.clone());
+            spans.extend(label.spans);
             spans.push(Span::raw(BLANK.repeat(pad)));
         }
         spans.push(Span::styled(self.caps.0, self.cap_style));
@@ -427,5 +430,26 @@ mod tests {
     fn renders_as_a_widget() {
         let buf = render_buffer(Gauge::new(0.25).label("q", 2).percent(0), 20, 1);
         assert_eq!(buffer_text(&buf).trim_end(), "q ▕██▌       ▏   25%");
+    }
+
+    #[test]
+    fn a_label_wider_than_its_column_is_cut() {
+        let gauge = Gauge::new(0.5).label("a very long label", 6).percent(1).text("1 of 2");
+        let line = gauge.line(30);
+        assert_eq!(line.width(), 30);
+        assert!(line.to_string().starts_with("a ver…▕"), "{line}");
+        assert!(line.to_string().ends_with("   50.0%  1 of 2"), "{line}");
+        // in line with one whose label fits
+        let short = Gauge::new(0.5).label("ring", 6).percent(1).text("1 of 2").line(30).to_string();
+        let bar_at = |text: &str| text.split('▕').next().map(str::width);
+        assert_eq!(bar_at(&line.to_string()), bar_at(&short));
+    }
+
+    #[test]
+    fn a_negative_zero_is_zero() {
+        for share in [-0.0, -1e-300, -5.0] {
+            let line = Gauge::new(share).percent(1).bar_width(4).line(20).to_string();
+            assert!(line.ends_with("  0.0%") && !line.contains('-'), "{share:?}: {line}");
+        }
     }
 }

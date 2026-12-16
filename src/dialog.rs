@@ -16,10 +16,10 @@ Sizing keeps both fixes those copies had between them, and adds wrapping:
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Clear, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Widget, Wrap};
 
 use crate::popup::{chrome, popup_block, to_u16};
 use crate::{LineEditor, centered_rect, wrap_lines};
@@ -183,13 +183,15 @@ impl<'a> InputDialog<'a> {
             .max(self.min_width)
             .min(outer.width);
         let inner_w = width.saturating_sub(chrome_w);
-        let height = wrap_lines(self.body(inner_w), inner_w).saturating_add(chrome_h);
+        let height = wrap_lines(self.prompt.clone(), inner_w)
+            .saturating_add(wrap_lines(self.tail(inner_w), inner_w))
+            .saturating_add(chrome_h);
         centered_rect(outer, width, height)
     }
 
-    /// Prompt, editor, checkbox, footer: the dialog's lines for an inner width.
-    fn body(&self, inner_w: u16) -> Text<'a> {
-        let mut text = self.prompt.clone();
+    /// Editor, checkbox, footer, a blank line before each: what is under the prompt, for an inner width.
+    fn tail(&self, inner_w: u16) -> Text<'a> {
+        let mut text = Text::default();
         text.push_line(Line::default());
         text.push_line(self.editor.line(inner_w));
         if let Some((label, checked)) = self.checkbox {
@@ -223,8 +225,8 @@ impl Widget for InputDialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let popup = self.area(area);
         let block = popup_block(self.title.clone()).style(self.style);
-        let body = self.body(block.inner(popup).width);
-        render_popup(Paragraph::new(body).block(block), popup, buf);
+        let tail = self.tail(block.inner(popup).width);
+        render_popup(block, self.prompt, tail, popup, buf);
     }
 }
 
@@ -272,20 +274,22 @@ impl<'a> ConfirmDialog<'a> {
     /// Where the dialog lands when rendered into `outer`.
     pub fn area(&self, outer: Rect) -> Rect {
         let (chrome_w, chrome_h) = chrome(&popup_block(self.title.clone()));
-        let body = self.body();
+        let tail = self.tail();
         // max-then-min, not clamp: clamp(min, w) panics when w < min
-        let width = to_u16(body.width())
+        let width = to_u16(self.message.width().max(tail.width()))
             .saturating_add(chrome_w)
             .max(self.min_width)
             .min(outer.width);
         let inner_w = width.saturating_sub(chrome_w);
-        let height = wrap_lines(body, inner_w).saturating_add(chrome_h);
+        let height = wrap_lines(self.message.clone(), inner_w)
+            .saturating_add(wrap_lines(tail, inner_w))
+            .saturating_add(chrome_h);
         centered_rect(outer, width, height)
     }
 
-    /// Message, command, hint, a blank line between each.
-    fn body(&self) -> Text<'a> {
-        let mut text = self.message.clone();
+    /// Command and hint, a blank line before each: what is under the message.
+    fn tail(&self) -> Text<'a> {
+        let mut text = Text::default();
         if let Some(command) = &self.command {
             text.push_line(Line::default());
             text.push_line(command.clone());
@@ -300,7 +304,8 @@ impl Widget for ConfirmDialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let popup = self.area(area);
         let block = popup_block(self.title.clone()).style(self.style);
-        render_popup(Paragraph::new(self.body()).block(block), popup, buf);
+        let tail = self.tail();
+        render_popup(block, self.message, tail, popup, buf);
     }
 }
 
@@ -327,9 +332,21 @@ pub fn confirm_answer(key: KeyEvent) -> Option<Answer> {
 
 /* ===== helpers ============================================================ */
 
-fn render_popup(body: Paragraph, area: Rect, buf: &mut Buffer) {
+/**
+A dialog in `area`: `tail` whole at the bottom of `block`, `head` in what
+is left above it. A dialog taller than the screen loses the end of its
+prompt or message, then: not the line that is typed into, the command about
+to be run, or the keys that answer it, which were its last lines and so the
+first to go.
+*/
+fn render_popup(block: Block, head: Text, tail: Text, area: Rect, buf: &mut Buffer) {
     Clear.render(area, buf);
-    body.wrap(Wrap { trim: false }).render(area, buf);
+    let inner = block.inner(area);
+    block.render(area, buf);
+    let tail_rows = wrap_lines(tail.clone(), inner.width).min(inner.height);
+    let [above, below] = Layout::vertical([Constraint::Fill(1), Constraint::Length(tail_rows)]).areas(inner);
+    Paragraph::new(head).wrap(Wrap { trim: false }).render(above, buf);
+    Paragraph::new(tail).wrap(Wrap { trim: false }).render(below, buf);
 }
 
 /* ===== tests ============================================================== */
@@ -485,5 +502,29 @@ mod tests {
             None,
             "a held-down y doesn't confirm"
         );
+    }
+
+    #[test]
+    fn a_dialog_taller_than_the_screen_keeps_its_last_lines() {
+        let long: String = (1..=30).map(|n| format!("dataset {n}\n")).collect();
+        let editor = LineEditor::new("typed-here");
+        let input = InputDialog::new("Rename", long.as_str(), &editor);
+        let shown = screen(input, 80, 24);
+        assert!(shown.contains("dataset 1\n") || shown.contains("dataset 1 "), "{shown}");
+        assert!(shown.contains("typed-here"), "the editor is off the screen:\n{shown}");
+        assert!(shown.contains("Esc"), "and the keys:\n{shown}");
+        assert!(!shown.contains("dataset 30"));
+
+        let confirm = ConfirmDialog::new("Destroy", long.as_str()).command("zfs destroy tank/data");
+        let shown = screen(confirm, 80, 24);
+        assert!(shown.contains("zfs destroy tank/data"), "the command is off the screen:\n{shown}");
+        assert!(shown.contains("confirm"), "and the keys:\n{shown}");
+
+        // every size down to nothing draws
+        for (w, h) in [(80, 5), (10, 3), (3, 2), (1, 1), (0, 0)] {
+            let confirm = ConfirmDialog::new("Destroy", long.as_str()).command("zfs destroy tank/data");
+            screen(confirm, w, h);
+            screen(InputDialog::new("Rename", long.as_str(), &editor), w, h);
+        }
     }
 }

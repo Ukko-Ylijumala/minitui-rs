@@ -599,7 +599,11 @@ impl<'a, F: Fn(usize) -> TableRow<'a>> StatefulWidget for ColumnTable<'a, F> {
     fn render(self, area: Rect, buf: &mut Buffer, cursor: &mut ListCursor) {
         let inner = self.block.as_ref().map_or(area, |b| b.inner(area));
         let body = inner.height.saturating_sub(HEADER_ROWS);
-        let shown = cursor.window(self.len, body.into());
+        // the cursor has a row in view whatever the room: with none for it, none is made or counted
+        let shown = match (cursor.window(self.len, body.into()), body) {
+            (shown, 0) => shown.start..shown.start,
+            (shown, _) => shown,
+        };
         let rows: Vec<TableRow> = shown.clone().map(&self.row).collect();
         let need: Vec<u16> = needs(self.columns, &content_widths(&rows, self.columns.len()));
         let lanes = Lanes::new(self.columns, &need, inner, self.gap);
@@ -607,7 +611,7 @@ impl<'a, F: Fn(usize) -> TableRow<'a>> StatefulWidget for ColumnTable<'a, F> {
         if let Some(block) = self.block {
             let label = self
                 .indicator
-                .filter(|_| self.len > usize::from(body))
+                .filter(|_| body > 0 && self.len > usize::from(body))
                 .map(|what| range_label(what, shown.clone(), self.len));
             with_notes(block, label, lanes.hidden(), self.note_style).render(area, buf);
         }
@@ -738,5 +742,23 @@ mod tests {
         let up = Sort::new(1, false);
         values.sort_by(|a, b| up.cmp_opt(*a, *b));
         assert_eq!(values, [Some(1), Some(2), Some(3), None], "no value last either way");
+    }
+
+    #[test]
+    fn room_for_the_header_only() {
+        let columns = columns();
+        let made = std::cell::Cell::new(0);
+        let table = ColumnTable::new(&columns, 20, |_| {
+            made.set(made.get() + 1);
+            TableRow::new(["/a", "1", "x"])
+        })
+        .block(Block::bordered());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
+        let mut cursor = ListCursor::with_selected(Some(5));
+        table.render(buf.area, &mut buf, &mut cursor);
+        let rows = buffer_rows(&buf);
+        assert!(!rows[2].contains("of 20"), "it counts rows it does not show: {rows:?}");
+        assert_eq!(made.get(), 0, "and makes them");
+        assert_eq!(cursor.selected(), Some(5));
     }
 }

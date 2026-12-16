@@ -27,6 +27,8 @@ use crate::{Scroll, TextView, centered_rect};
 static DEFAULT_TITLE: &str = "keys";
 /// Columns between the key column and the descriptions of a row table.
 const KEY_GAP: usize = 2;
+/// The corners a title in the top border leaves standing.
+const TITLE_CORNERS: usize = 2;
 /// An area big enough to measure any block's chrome against.
 const PROBE: Rect = Rect::new(0, 0, 1000, 1000);
 
@@ -157,8 +159,18 @@ impl<'a> HelpPopup<'a> {
     /// The size the popup wants: content plus chrome, uncapped.
     fn size(&self) -> (u16, u16) {
         let (chrome_w, chrome_h) = chrome(&self.make_block());
+        /*
+        As wide as its title, too: a title is drawn in the border and
+        takes no column of the content, so a short text had a box the title
+        did not fit in. Only the default box's title is known here; a
+        block of the app's own does not say what titles it has.
+        */
+        let title_w = match self.block {
+            Some(_) => 0,
+            None => padded(self.title.clone()).width() + TITLE_CORNERS,
+        };
         (
-            to_u16(self.text.width()).saturating_add(chrome_w),
+            to_u16(self.text.width()).saturating_add(chrome_w).max(to_u16(title_w)),
             to_u16(self.text.height()).saturating_add(chrome_h),
         )
     }
@@ -361,5 +373,15 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (3, 2)] {
             render(HelpPopup::new(TEXT), w, h);
         }
+    }
+
+    #[test]
+    fn as_wide_as_its_title() {
+        let popup = HelpPopup::new("q quit\nh help").title("keyboard shortcuts");
+        let rows = render(popup, 60, 8);
+        assert!(rows.iter().any(|row| row.contains("┌ keyboard shortcuts ┐")), "{rows:#?}");
+        // screen permitting
+        let popup = HelpPopup::new("q quit\nh help").title("keyboard shortcuts");
+        assert_eq!(popup.area(Rect::new(0, 0, 12, 8)).width, 12);
     }
 }
