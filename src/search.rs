@@ -311,7 +311,11 @@ impl TextSearch {
             .iter()
             .map(|l| usize::from(wrap_lines(borrowed(l), cols)))
             .sum();
-        let word_start = before.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+        // past the white space itself, which is not always one byte (a no-break space is two)
+        let word_start = before
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
         let word_end = shown[range.start..]
             .find(char::is_whitespace)
             .map_or(shown.len(), |at| range.start + at);
@@ -349,8 +353,15 @@ impl TextSearch {
         out
     }
 
-    /// `line` with the byte ranges of its matches marked, `now` (one of them)
-    /// apart: each span cut where a range starts or ends.
+    /**
+    `line` with the byte ranges of its matches marked, `now` (one of them)
+    apart: each span cut where a range starts or ends.
+
+    The ranges are in order and apart from each other (a search finds
+    them so), and so are the spans: one walk over both, a range looked at
+    again only by the span it runs on into. A line of 10,000 matches in
+    100,000 spans was every range for every span, twice, on every frame.
+    */
     fn mark<'a>(
         &self,
         line: &'a Line<'_>,
@@ -359,28 +370,34 @@ impl TextSearch {
     ) -> Line<'a> {
         let mut spans: Vec<Span<'a>> = Vec::with_capacity(line.spans.len() + 2 * ranges.len());
         let mut start = 0;
+        // the first range that does not end before the text looked at
+        let mut next = 0;
         for span in &line.spans {
             let text: &'a str = span.content.as_ref();
             let end = start + text.len();
-            // the cuts within this span: its edges and every range edge between them
-            let mut cuts = vec![start, end];
-            cuts.extend(
-                ranges
-                    .iter()
-                    .flat_map(|(_, r)| [r.start, r.end])
-                    .filter(|&c| c > start && c < end && text.is_char_boundary(c - start)),
-            );
-            cuts.sort_unstable();
-            cuts.dedup();
-            for pair in cuts.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let within = ranges.iter().map(|(_, r)| r).find(|r| r.start <= a && b <= r.end);
+            // an edge of a range, where this span can be cut there: within it, between characters
+            let cut = |edge: usize| (edge > start && edge < end && text.is_char_boundary(edge - start)).then_some(edge);
+            let mut at = start;
+            while at < end {
+                while ranges.get(next).is_some_and(|(_, r)| r.end <= at) {
+                    next += 1;
+                }
+                // the piece from `at`: within the range, or up to it, or the rest of the span
+                let range = ranges.get(next).map(|(_, r)| r);
+                let (to, within) = match range {
+                    Some(r) if r.start <= at => (cut(r.end).unwrap_or(end), Some(r)),
+                    Some(r) => (cut(r.start).unwrap_or(end), None),
+                    None => (end, None),
+                };
+                // a range that starts inside a character of this span marks from the next cut on
+                let within = within.filter(|r| to <= r.end);
                 let style = match within {
                     Some(r) if now == Some(r) => span.style.patch(self.current_style),
                     Some(_) => self.found_style.map_or(span.style, |s| span.style.patch(s)),
                     None => span.style,
                 };
-                spans.push(Span::styled(&text[a - start..b - start], style));
+                spans.push(Span::styled(&text[at - start..to - start], style));
+                at = to;
             }
             start = end;
         }
@@ -426,7 +443,12 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::style::Stylize;
 
+    use std::time::{Duration, Instant};
+
     use crate::{TextView, buffer_rows, render_stateful_buffer};
+
+    /// Far more than one walk takes on a busy machine, far less than a walk per span.
+    const MARK_LIMIT: Duration = Duration::from_secs(5);
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -685,5 +707,118 @@ mod tests {
         assert!(bar.is_shown());
         let line = bar.line(40).to_string();
         assert!(line.starts_with("search") && line.contains('x') && line.trim_end().ends_with("2 of 3"), "{line:?}");
+    }
+
+    #[test]
+    fn a_wrapped_match_after_white_space_of_several_bytes() {
+        // a no-break space, an ideographic one: the word starts past all of their bytes
+        for line in ["price:\u{a0}needle here", "価格\u{3000}needle", "a\u{2003}\u{a0}needle"] {
+            let lines = vec![Line::raw(line)];
+            let mut scroll = Scroll::new();
+            let mut search = TextSearch::new();
+            search.start();
+            for c in "needle".chars() {
+                search.handle_key(press(KeyCode::Char(c)), &lines, &mut scroll, Some(8));
+            }
+            assert_eq!(search.matches().len(), 1, "{line:?}");
+            assert!(search.step(1, &lines, &mut scroll, Some(8)));
+            search.reveal(&lines, &mut scroll, Some(1));
+        }
+    }
+
+    /// What `mark` did before it walked spans and ranges together: every range for every span.
+    fn mark_by_every_range<'a>(
+        search: &TextSearch,
+        line: &'a Line<'_>,
+        ranges: &[(usize, Range<usize>)],
+        now: Option<&Range<usize>>,
+    ) -> Vec<(&'a str, Style)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for span in &line.spans {
+            let text: &'a str = span.content.as_ref();
+            let end = start + text.len();
+            let mut cuts = vec![start, end];
+            cuts.extend(ranges.iter().flat_map(|(_, r)| [r.start, r.end]).filter(|&c| c > start && c < end));
+            cuts.sort_unstable();
+            cuts.dedup();
+            for pair in cuts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let style = match ranges.iter().map(|(_, r)| r).find(|r| r.start <= a && b <= r.end) {
+                    Some(r) if now == Some(r) => span.style.patch(search.current_style),
+                    Some(_) => search.found_style.map_or(span.style, |s| span.style.patch(s)),
+                    None => span.style,
+                };
+                out.push((&text[a - start..b - start], style));
+            }
+            start = end;
+        }
+        out
+    }
+
+    /// Pieces next to each other in one style, as one: where a span is cut is not what is shown.
+    fn joined(pieces: impl IntoIterator<Item = (String, Style)>) -> Vec<(String, Style)> {
+        let mut out: Vec<(String, Style)> = Vec::new();
+        for (text, style) in pieces {
+            match out.last_mut() {
+                Some((last, last_style)) if *last_style == style => last.push_str(&text),
+                _ => out.push((text, style)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn marked_as_by_every_range_for_every_span() {
+        let mut state: u64 = 11;
+        let mut next = |below: u64| -> u64 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let words = ["ab", "b", "a", "日ab", "é", " ", "aab", "", "ba"];
+        let styles = [Style::new(), Style::new().fg(Color::Red), Style::new().bold()];
+        for round in 0..400 {
+            let spans: Vec<Span> = (0..next(12))
+                .map(|_| Span::styled(words[next(9) as usize], styles[next(3) as usize]))
+                .collect();
+            let lines = vec![Line::from(spans)];
+            let mut scroll = Scroll::new();
+            let mut search = TextSearch::new();
+            if round % 5 == 0 {
+                search = search.found_style(None);
+            }
+            search.start();
+            for c in ["a", "ab", "b", "ba", "aa", "é", "b a"][next(7) as usize].chars() {
+                search.handle_key(press(KeyCode::Char(c)), &lines, &mut scroll, None);
+            }
+            for _ in 0..next(4) {
+                search.step(1, &lines, &mut scroll, None);
+            }
+            let now = search.current().map(|(_, r)| r.clone());
+            let wanted = mark_by_every_range(&search, &lines[0], search.matches(), now.as_ref());
+            let got = search.mark(&lines[0], search.matches(), now.as_ref());
+            assert_eq!(
+                joined(got.spans.iter().map(|s| (s.content.to_string(), s.style))),
+                joined(wanted.into_iter().map(|(text, style)| (text.to_string(), style))),
+                "round {round}: {:?} in {:?}",
+                search.text(),
+                lines[0]
+            );
+            assert_eq!(got.to_string(), lines[0].to_string());
+        }
+    }
+
+    #[test]
+    fn many_matches_in_many_spans_are_marked_in_one_walk() {
+        // a line of 20,000 spans with a match in each: seconds by every range for every span
+        let spans: Vec<Span> = (0..20_000).map(|_| Span::raw("xe ")).collect();
+        let lines = vec![Line::from(spans)];
+        let mut scroll = Scroll::new();
+        let search = searched("e", &lines, &mut scroll);
+        assert!(search.is_capped());
+        let began = Instant::now();
+        let marked = search.marked(&lines);
+        assert!(began.elapsed() < MARK_LIMIT, "{:?}", began.elapsed());
+        assert_eq!(marked[0].spans.len(), 20_000 + 2 * 10_000);
     }
 }
