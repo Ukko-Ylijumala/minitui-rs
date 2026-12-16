@@ -35,11 +35,14 @@ descriptor 2 into a [`LogBuffer`] for the guard's lifetime, for an app whose
 diagnostics are `eprintln!`s it cannot rewrite (see `capture.rs`).
 */
 
+use std::cell::Cell;
 use std::fmt;
+#[cfg(not(test))]
+use std::io::{Write, stderr};
 use std::io::{Error, ErrorKind, Result, Stdout, stdout};
 use std::mem;
 use std::panic::{self, PanicHookInfo};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::thread::{self, ThreadId};
 
@@ -61,11 +64,11 @@ use crate::{LogBuffer, LogLevel};
 /* ===== consts and statics ================================================= */
 
 /*
-Terminal state as bits in one atomic, so teardown can take and clear all of
-it in a single `swap` (idempotent: a second caller sees 0 and does nothing).
-CLAIMED is set first, before any terminal change, and stays set until
-teardown: it is what `tui_active` reports. The others record which setup
-steps actually happened, so teardown undoes exactly those.
+Terminal state as bits in one atomic. CLAIMED is set first, before any
+terminal change, and is cleared last, once the terminal is back: it is what
+`tui_active` reports. The others record which setup steps actually
+happened; a teardown takes them all at once and undoes exactly those
+(idempotent: a second one finds none).
 */
 const CLAIMED: u8 = 1 << 0;
 const RAW_MODE: u8 = 1 << 1;
@@ -74,6 +77,15 @@ const KB_FLAGS: u8 = 1 << 3;
 const STDERR: u8 = 1 << 4;
 
 static STATE: AtomicU8 = AtomicU8::new(0);
+/// How many guards were built: each has its number, and only the last one's drop undoes anything.
+static BUILT: AtomicU64 = AtomicU64::new(0);
+/// One teardown at a time: a second caller returns when the terminal is back, not before.
+static TEARDOWN: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// This thread is in [`restore_terminal`]: a panic there comes back through the hook, to the lock it holds.
+    static TEARING_DOWN: Cell<bool> = const { Cell::new(false) };
+}
 /// The process-wide panic hook is installed (once, by the first guard).
 static HOOK: Once = Once::new();
 /// The live guard's panic settings; `None` while no guard is alive.
@@ -157,6 +169,8 @@ guard.term.draw(|frame| { /* ... */ })?;
 */
 pub struct TerminalGuard {
     pub term: Tui,
+    /// Which guard this is, of those built (see [`BUILT`]).
+    built: u64,
 }
 
 /// Settings for a [`TerminalGuard`]; finish with [`GuardBuilder::build`].
@@ -186,6 +200,19 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        release(self.built);
+    }
+}
+
+/**
+What the drop of guard number `built` does: the teardown, unless a later
+guard has the terminal. A guard outlives its own teardown when the panic
+hook or [`restore_terminal`] ran first, and the app may build the next one
+before it lets go of this one (`guard = TerminalGuard::new()?`): its drop
+must not take the new guard's terminal down.
+*/
+fn release(built: u64) {
+    if BUILT.load(Ordering::Acquire) == built {
         restore_terminal();
         set_config(None);
     }
@@ -285,8 +312,12 @@ impl GuardBuilder {
 
     /**
     Enter TUI mode. Fails with [`ErrorKind::AlreadyExists`] while another
-    guard is alive; on any other failure, whatever setup already happened is
-    undone before returning.
+    guard has the terminal; on any other failure, whatever setup already
+    happened is undone before returning.
+
+    A guard whose terminal was already given back (by the panic hook, or by
+    [`restore_terminal`] around a child process that needs the screen) does
+    not stand in the way, and its drop leaves the new guard alone.
     */
     pub fn build(self) -> Result<TerminalGuard> {
         if STATE
@@ -295,6 +326,7 @@ impl GuardBuilder {
         {
             return Err(Error::new(ErrorKind::AlreadyExists, ERR_ACTIVE));
         }
+        let built = BUILT.fetch_add(1, Ordering::AcqRel) + 1;
         // the hook before any terminal change: a panic from here on restores it
         install_hook();
         set_config(Some(Arc::new(HookConfig {
@@ -305,7 +337,7 @@ impl GuardBuilder {
         })));
         let levels = self.stderr_levels.unwrap_or(LogLevel::of_line);
         match enter(self.keyboard, self.stderr.map(|log| (log, levels))) {
-            Ok(term) => Ok(TerminalGuard { term }),
+            Ok(term) => Ok(TerminalGuard { term, built }),
             Err(e) => {
                 restore_terminal();
                 set_config(None);
@@ -341,9 +373,25 @@ Undo whatever TUI setup is in effect, in reverse order. Idempotent and safe
 from any thread; a no-op while no guard is active. The guard calls this on
 drop and the panic hook calls it on a panic. Call it yourself only to leave
 TUI mode early, e.g. from a signal handler that is about to exit.
+
+When it returns the terminal is back, whoever undid it: a caller that finds
+another thread at it waits for that one. [`tui_active`] says so only then.
 */
 pub fn restore_terminal() {
-    let state = STATE.swap(0, Ordering::AcqRel);
+    // a panic in here would come back through the hook, to wait for itself
+    if TEARING_DOWN.try_with(|at_it| at_it.replace(true)).unwrap_or(false) {
+        return;
+    }
+    {
+        let _one_at_a_time = lock(&TEARDOWN);
+        undo(STATE.fetch_and(CLAIMED, Ordering::AcqRel));
+        STATE.fetch_and(!CLAIMED, Ordering::AcqRel);
+    }
+    let _ = TEARING_DOWN.try_with(|at_it| at_it.set(false));
+}
+
+/// Undo the setup steps recorded in `state`, in reverse order.
+fn undo(state: u8) {
     let mut out = stdout();
     /*
     Pop before leaving the alternate screen: kitty keeps a separate flag
@@ -368,7 +416,8 @@ pub fn restore_terminal() {
 
 /**
 Whether a guard currently owns the terminal: from the start of its setup
-until it is restored (by drop or by the panic hook). While it is, nothing
+until it is restored (by drop or by the panic hook), the restoring
+included. While it is, nothing
 else may write to stdout, nor to stderr unless the guard captures it
 ([`GuardBuilder::capture_stderr`]). A render loop on another thread should
 also check this before drawing, since the panic hook may have restored the
@@ -381,8 +430,23 @@ pub fn tui_active() -> bool {
 /// `eprintln!` unless the TUI is active; see the [`eprintln_safe!`](crate::eprintln_safe!) macro.
 pub fn eprintln_safe(args: fmt::Arguments<'_>) {
     if !tui_active() {
-        eprintln!("{args}");
+        eprint_line(args);
     }
+}
+
+/**
+A line on stderr, and nothing done about a stderr that cannot be written
+(a closed pipe, a terminal that hung up). `eprintln!` panics there, which
+in the panic hook is a panic while panicking: the process aborts.
+
+Under test it is `eprintln!` all the same: only the macro's output is
+taken by the test harness's capture.
+*/
+fn eprint_line(args: fmt::Arguments<'_>) {
+    #[cfg(test)]
+    eprintln!("{args}");
+    #[cfg(not(test))]
+    let _ = writeln!(stderr().lock(), "{args}");
 }
 
 /* ===== the panic hook ===================================================== */
@@ -413,7 +477,7 @@ fn on_panic(info: &PanicHookInfo, prev: &(dyn Fn(&PanicHookInfo) + Send + Sync))
     // restore first, so the report lands on the real screen
     restore_terminal();
     match &cfg.prefix {
-        Some(prefix) => eprintln!("{prefix}: {info}"),
+        Some(prefix) => eprint_line(format_args!("{prefix}: {info}")),
         None => prev(info),
     }
 }
@@ -494,6 +558,7 @@ mod tests {
     use std::io::{Write, stderr};
     use std::panic::catch_unwind;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     use crate::capture::tests::{FakeTerminal, stderr_id};
 
@@ -656,6 +721,47 @@ mod tests {
         assert!(shown.is_empty() || shown.contains(TEST_PANIC), "{shown:?}");
         assert!(!shown.contains("said while"), "{shown:?}");
         assert_eq!(log.with(|e| e.iter().map(|e| e.msg.clone()).collect::<Vec<_>>()), ["said while the TUI was up"]);
+        reset();
+    }
+
+    #[test]
+    fn an_old_guard_leaves_the_next_one_its_terminal() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _serial = fake_guard(PanicPolicy::Always, &calls);
+        let old = BUILT.fetch_add(1, Ordering::AcqRel) + 1;
+        // the hook took the terminal back; the app builds the next guard and only then drops the old one
+        assert!(catch_unwind(|| panic!("{TEST_PANIC}")).is_err());
+        assert!(!tui_active());
+        let new = BUILT.fetch_add(1, Ordering::AcqRel) + 1;
+        STATE.store(CLAIMED, Ordering::Release);
+        release(old);
+        assert!(tui_active(), "the old guard's drop took the new one's terminal");
+        assert!(lock(&CONFIG).is_some(), "and its panic settings");
+        release(new);
+        assert!(!tui_active());
+        assert!(lock(&CONFIG).is_none());
+        reset();
+    }
+
+    #[test]
+    fn a_second_restore_waits_for_the_first() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _serial = fake_guard(PanicPolicy::Always, &calls);
+        // a teardown in progress, as far as anyone else can tell
+        let first = lock(&TEARDOWN);
+        let second = thread::spawn(restore_terminal);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!second.is_finished(), "it returned with the terminal not yet back");
+        assert!(tui_active(), "not back until the teardown is through");
+        drop(first);
+        second.join().unwrap();
+        assert!(!tui_active());
+        // a panic inside a teardown comes back through the hook on the same thread: no waiting for itself
+        TEARING_DOWN.with(|at_it| at_it.set(true));
+        let held = lock(&TEARDOWN);
+        restore_terminal();
+        drop(held);
+        TEARING_DOWN.with(|at_it| at_it.set(false));
         reset();
     }
 
