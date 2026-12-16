@@ -64,6 +64,19 @@ static PERL_NO_QUOTE_AFTER: &[u8] = b"$\\_";
 /// After one of these a JavaScript `/` opens a regular expression: there is
 /// no value to divide.
 static REGEX_AFTER: &[u8] = b"(,=:[!&|?{};+-*%<>~^";
+/// After one of these words too: they end in a letter as a value's name does, and take a value.
+static REGEX_AFTER_WORDS: [&[u8]; 14] = [
+    b"return", b"typeof", b"case", b"in", b"of", b"delete", b"void", b"throw", b"yield", b"await", b"else", b"do",
+    b"instanceof", b"new",
+];
+/**
+How far a JavaScript `/` is followed for the end of a regular expression.
+One that does not end sooner is taken for a division. Without the limit
+each `/` after an operator was followed to its line's end, and a line of
+`=/[` (a class that is never closed lets no later `/` end it) took time by
+the square of its length: minutes for a megabyte, with the viewer waiting.
+*/
+const REGEX_MAX_LEN: usize = 1024;
 
 /* ===== types ============================================================== */
 
@@ -677,8 +690,8 @@ impl Lexer<'_> {
     with its line at the latest, as the language has it.
     */
     fn js(&mut self) {
-        // the last byte that was not white space, outside comments
-        let mut before = b';';
+        // the last byte that was not white space, outside comments, and where it is
+        let (mut before, mut before_at) = (b';', 0);
         while let Some(c) = self.peek(0) {
             let at = self.at;
             let end: Option<(usize, Option<Syntax>)> = match (c, self.peek(1)) {
@@ -686,7 +699,9 @@ impl Lexer<'_> {
                 (b'/', Some(b'*')) => {
                     Some((self.after(at + BLOCK_OPEN.len(), BLOCK_CLOSE), Some(Syntax::Comment)))
                 }
-                (b'/', _) if REGEX_AFTER.contains(&before) => self.regex_end(at).map(|end| (end, None)),
+                (b'/', _) if REGEX_AFTER.contains(&before) || self.ends_regex_word(before, before_at) => {
+                    self.regex_end(at).map(|end| (end, None))
+                }
                 (b'"' | b'\'', _) => Some((self.quote_end(at, true), Some(Syntax::String))),
                 (b'`', _) => Some((self.quote_end(at, false), Some(Syntax::String))),
                 _ => None,
@@ -704,7 +719,7 @@ impl Lexer<'_> {
                 }
                 None => {
                     if !c.is_ascii_whitespace() {
-                        before = c;
+                        (before, before_at) = (c, at);
                     }
                     self.at += 1;
                 }
@@ -712,13 +727,30 @@ impl Lexer<'_> {
         }
     }
 
+    /**
+    Whether the word that ends at `at`, in the byte `last`, is one of
+    [`REGEX_AFTER_WORDS`]: `return /"/.test(s)` has a regular expression,
+    where `total / 2` has a division. A property of that name (`x.in`) is
+    a value.
+    */
+    fn ends_regex_word(&self, last: u8, at: usize) -> bool {
+        if !last.is_ascii_lowercase() || self.b.get(at) != Some(&last) {
+            return false;
+        }
+        let is_word = |c: &u8| is_name(*c) || *c == b'$';
+        let start = at + 1 - self.b[..=at].iter().rev().take_while(|c| is_word(c)).count();
+        let after_dot = self.b[..start].iter().rev().find(|c| !c.is_ascii_whitespace()) == Some(&b'.');
+        !after_dot && REGEX_AFTER_WORDS.contains(&&self.b[start..=at])
+    }
+
     /// Just past the regular expression literal at `open` and its flags;
-    /// `None` when the line ends first, which makes the `/` a division
-    /// after all.
+    /// `None` when the line ends first or it is longer than
+    /// [`REGEX_MAX_LEN`], which makes the `/` a division after all.
     fn regex_end(&self, open: usize) -> Option<usize> {
         let mut in_class = false;
         let mut i = open + 1;
-        while i < self.b.len() {
+        let limit = self.b.len().min(open.saturating_add(REGEX_MAX_LEN));
+        while i < limit {
             match self.b[i] {
                 b'\n' => return None,
                 b'\\' => i += 1,
@@ -801,6 +833,10 @@ fn is_magic(word: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Far more than a pass over a few hundred kilobytes takes on a busy machine; by the square it is minutes.
+    const LEX_LIMIT: Duration = Duration::from_secs(10);
 
     /// Each token of `text` as `kind:text`.
     fn lexed(text: &str, lang: Lang) -> Vec<String> {
@@ -1074,5 +1110,31 @@ mod tests {
         let tokens = [Token::new(0..5, Syntax::Tag), Token::new(6..8, Syntax::Variable)];
         let styled: Vec<(Range<usize>, Style)> = Token::styles(&tokens).collect();
         assert_eq!(styled, [(0..5, Syntax::Tag.style()), (6..8, Syntax::Variable.style())]);
+    }
+
+    #[test]
+    fn a_regular_expression_after_a_keyword() {
+        // the quote is the expression's: the strings after it are the line's own
+        assert_eq!(js("return /\"/.test(s) ? \"yes\" : \"no\"; z = 2;"), ["String:\"yes\"", "String:\"no\""]);
+        assert_eq!(js("if (typeof/'/.exec(x)) y = 'a'"), ["String:'a'"]);
+        assert_eq!(js("case /'/: 'b'"), ["String:'b'"]);
+        // a name that only ends like one, and a property of that name, are values: a division
+        assert_eq!(js("x = myreturn / 2 + 'k' / 3"), ["String:'k'"]);
+        assert_eq!(js("x = a.in / 2 + 'k' / 3"), ["String:'k'"]);
+        assert_eq!(js("x = $do / 2 + 'k' / 3"), ["String:'k'"]);
+    }
+
+    #[test]
+    fn a_line_of_slashes_is_read_in_one_pass() {
+        // a class never closed lets no later slash end the expression: each was followed to the line's end
+        let text = "=/[".repeat(100_000);
+        let began = Instant::now();
+        assert_eq!(js(&text), NONE);
+        assert!(began.elapsed() < LEX_LIMIT, "{:?}", began.elapsed());
+        // one longer than is looked for is a division, and what follows is read as it stands
+        let long = format!("x = /{}/ + 'k'", "a".repeat(REGEX_MAX_LEN));
+        assert_eq!(js(&long), ["String:'k'"]);
+        let within = format!("x = /{}'/ + 'k'", "a".repeat(REGEX_MAX_LEN - 10));
+        assert_eq!(js(&within), ["String:'k'"]);
     }
 }
