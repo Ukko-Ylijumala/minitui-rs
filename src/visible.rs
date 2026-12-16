@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 /* ===== consts and statics ================================================= */
 
@@ -175,7 +175,8 @@ impl Visible {
     {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let (mut run, mut run_style) = (String::new(), Style::new());
-        let mut col = 0;
+        // the column `plain` starts in; what stands from there on is measured as one text
+        let (mut col, mut plain) = (0, 0);
         for (i, c) in line.char_indices() {
             // a glyph only for what is not a tab, and only it allocates
             let glyph = (c != '\t').then(|| Self::glyph(c)).flatten();
@@ -189,19 +190,18 @@ impl Visible {
             run_style = style;
             match glyph {
                 None if c == '\t' => {
+                    col += line[plain..i].width();
                     let to = self.tab_cols - col % self.tab_cols;
                     run.extend(iter::repeat_n(' ', to));
-                    col += to;
+                    (col, plain) = (col + to, i + c.len_utf8());
                 }
                 // a glyph is ASCII: a column a character
                 Some(text) => {
-                    col += text.len();
+                    col += line[plain..i].width() + text.len();
+                    plain = i + c.len_utf8();
                     run.push_str(&text);
                 }
-                None => {
-                    col += c.width().unwrap_or(0);
-                    run.push(c);
-                }
+                None => run.push(c),
             }
         }
         if !run.is_empty() || spans.is_empty() {
@@ -238,6 +238,9 @@ mod tests {
     fn lines_end_at_newlines_and_tabs_at_stops() {
         assert_eq!(shown("a\tb\n\tc\r\nab\t|\n"), ["a   b", "    c", "ab  |"]);
         assert_eq!(shown(""), [""]);
+        // the stop is by the columns the text takes: this sign is two with its selector, one and none by its chars
+        assert_eq!(shown("\u{26a0}\u{fe0f}\tx\t|"), ["\u{26a0}\u{fe0f}  x   |"]);
+        assert_eq!(shown("日\u{1b}\tx\ty"), ["日^[    x   y"]);
         assert_eq!(shown("\n\n"), ["", ""]);
         assert_eq!(shown("no newline"), ["no newline"]);
         // a \r that does not close the line is a character like any other

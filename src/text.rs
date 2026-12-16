@@ -12,7 +12,7 @@ use std::ops::Range;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /* ===== consts and statics ================================================= */
 
@@ -71,8 +71,7 @@ pub fn ellipsize_start(s: &str, width: usize) -> Cow<'_, str> {
     let Some(room) = width.checked_sub(ELLIPSIS_W) else {
         return Cow::Borrowed("");
     };
-    let start = fit_from(s.char_indices().rev(), room).unwrap_or(s.len());
-    Cow::Owned(format!("{ELLIPSIS}{}", &s[start..]))
+    Cow::Owned(format!("{ELLIPSIS}{}", &s[fit_start(s, room)..]))
 }
 
 /**
@@ -87,11 +86,7 @@ pub fn ellipsize_end(s: &str, width: usize) -> Cow<'_, str> {
     let Some(room) = width.checked_sub(ELLIPSIS_W) else {
         return Cow::Borrowed("");
     };
-    // the byte offset just past the last char that still fits
-    let end = fit_from(s.char_indices(), room)
-        .map(|i| i + s[i..].chars().next().map_or(0, char::len_utf8))
-        .unwrap_or(0);
-    Cow::Owned(format!("{}{ELLIPSIS}", &s[..end]))
+    Cow::Owned(format!("{}{ELLIPSIS}", &s[..fit_end(s, room)]))
 }
 
 /**
@@ -121,16 +116,8 @@ pub fn fit_line(line: Line<'_>, width: usize, cut: Cut) -> Line<'_> {
             }
             let content: &str = &span.content;
             let part: &str = match cut {
-                Cut::End => {
-                    let end = fit_from(content.char_indices(), room - used)
-                        .map(|i| i + content[i..].chars().next().map_or(0, char::len_utf8))
-                        .unwrap_or(0);
-                    &content[..end]
-                }
-                Cut::Start => {
-                    let start = fit_from(content.char_indices().rev(), room - used).unwrap_or(content.len());
-                    &content[start..]
-                }
+                Cut::End => &content[..fit_end(content, room - used)],
+                Cut::Start => &content[fit_start(content, room - used)..],
             };
             if !part.is_empty() {
                 kept.push(Span::styled(part.to_string(), span.style));
@@ -147,12 +134,6 @@ pub fn fit_line(line: Line<'_>, width: usize, cut: Cut) -> Line<'_> {
     out
 }
 
-/**
-Walk `chars` (in either direction) while their widths still fit in `room`;
-the byte offset of the last char taken, `None` if not even the first fits.
-A wide char that would overflow stops the walk, so the result may come out
-a column short rather than over.
-*/
 /**
 `line` with its first `cols` display columns left out, for a view
 scrolled sideways; the spans keep their styles, and a borrowed span stays
@@ -205,17 +186,34 @@ pub(crate) fn skip_cols(line: Line<'_>, cols: usize) -> Line<'_> {
     out
 }
 
-fn fit_from(chars: impl Iterator<Item = (usize, char)>, room: usize) -> Option<usize> {
+/**
+Where the start of `s` that fits in `room` columns ends, in bytes. What is
+taken or left is a whole grapheme cluster, measured as the terminal shows
+it: an emoji with its variation selector is two columns, where its `char`s
+add up to one, and is never cut in two. A wide cluster that would overflow
+stops the walk, so the result may come out a column short rather than over.
+*/
+fn fit_end(s: &str, room: usize) -> usize {
     let mut used = 0;
-    let mut last = None;
-    for (i, c) in chars {
-        used += c.width().unwrap_or(0);
+    for (at, cluster) in s.grapheme_indices(true) {
+        used += cluster.width();
         if used > room {
-            break;
+            return at;
         }
-        last = Some(i);
     }
-    last
+    s.len()
+}
+
+/// Where the end of `s` that fits in `room` columns starts, in bytes; as [`fit_end`], from the other end.
+fn fit_start(s: &str, room: usize) -> usize {
+    let mut used = 0;
+    for (at, cluster) in s.grapheme_indices(true).rev() {
+        used += cluster.width();
+        if used > room {
+            return at + cluster.len();
+        }
+    }
+    0
 }
 
 /* ===== tests ============================================================== */
@@ -311,5 +309,41 @@ mod tests {
         assert_eq!(skip_cols(Line::from("漢字x"), 2).to_string(), "字x");
         // a combining mark goes with its letter
         assert_eq!(skip_cols(Line::from("e\u{301}fg"), 1).to_string(), "fg");
+    }
+
+    /// An emoji with its variation selector is two columns and one piece: its `char`s say one column, and two pieces.
+    #[test]
+    fn never_wider_than_asked_and_no_cluster_cut() {
+        let warn = "\u{26a0}\u{fe0f}";
+        assert_eq!(warn.width(), 2);
+        assert_eq!(ellipsize_end(&format!("{warn} disk nearly full"), 2), "…");
+        assert_eq!(ellipsize_end(&format!("{warn} disk nearly full"), 4), format!("{warn} …"));
+        assert_eq!(ellipsize_start(&format!("disk{warn}{warn}"), 4), format!("…{warn}"));
+        assert_eq!(ellipsize_start(&format!("disk{warn}{warn}"), 2), "…");
+        let texts = [
+            format!("{warn}{warn}{warn}{warn}"),
+            format!("a{warn}b{warn}c"),
+            "e\u{301}e\u{301}e\u{301}e\u{301}".to_string(),
+            "日本語のテキスト".to_string(),
+            "👨\u{200d}👩\u{200d}👧 family 🇫🇮 flag".to_string(),
+            "plain ascii text".to_string(),
+        ];
+        for text in &texts {
+            for width in 0..12 {
+                for (cut, fitted) in [(Cut::End, ellipsize_end(text, width)), (Cut::Start, ellipsize_start(text, width))] {
+                    assert!(fitted.width() <= width, "{text:?} at {width}: {fitted:?}");
+                    // what is kept is whole clusters of the text, from its own end
+                    let kept = fitted.trim_matches('…');
+                    let whole = text.graphemes(true).collect::<Vec<_>>();
+                    let of_kept = kept.graphemes(true).collect::<Vec<_>>();
+                    match cut {
+                        Cut::End => assert!(whole.starts_with(&of_kept), "{text:?} at {width}: {fitted:?}"),
+                        Cut::Start => assert!(whole.ends_with(&of_kept), "{text:?} at {width}: {fitted:?}"),
+                    }
+                    let line = fit_line(Line::from(vec![Span::raw("ab"), Span::raw(text.as_str())]), width, cut);
+                    assert!(line.width() <= width, "{text:?} at {width}: {line:?}");
+                }
+            }
+        }
     }
 }
