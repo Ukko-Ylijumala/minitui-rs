@@ -24,7 +24,7 @@ use std::ops::Range;
 #[cfg(feature = "log")]
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 #[cfg(feature = "log")]
@@ -375,6 +375,19 @@ fn one_row(msg: &str) -> String {
     }
 }
 
+/**
+`when` as a clock at `offset` reads it, in one step from its seconds: by
+way of the UTC reading the calendar is worked out three times, for every
+line of the log on every frame. A time before the epoch, which no log line
+has, goes that way.
+*/
+fn civil_at(when: SystemTime, offset: UtcOffset) -> CivilTime {
+    match when.duration_since(UNIX_EPOCH).map(|since| (i64::try_from(since.as_secs()), since.subsec_nanos())) {
+        Ok((Ok(secs), nanos)) => CivilTime::at(secs, offset).with_nanos(nanos),
+        _ => CivilTime::from(when).to_offset(offset),
+    }
+}
+
 /* ===== Stamp ============================================================== */
 
 impl Stamp {
@@ -391,7 +404,7 @@ impl Stamp {
             Self::DateTime => DateFormat::DATE_TIME,
             Self::Layout(layout) => layout,
         };
-        Some(layout.format(CivilTime::from(when).to_offset(offset)))
+        Some(layout.format(civil_at(when, offset)))
     }
 }
 
@@ -700,7 +713,7 @@ impl Log for LogSink {
 mod tests {
     use super::*;
     use crossterm::event::KeyCode;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
 
     use crate::{buffer_rows, render_buffer};
 
@@ -935,5 +948,23 @@ mod tests {
         let rows = buffer_rows(&render_buffer(Paragraph::new(chain.line(Stamp::None, false)), 60, 1));
         assert_eq!(rows[0].trim_end(), "Error: open failed  Caused by:     No such file");
         assert_eq!(chain.msg, "Error: open failed\n\nCaused by:\n    No such file", "the message itself is kept");
+    }
+
+    #[test]
+    fn a_time_at_an_offset_in_one_step_is_the_same_time() {
+        let offsets = [UtcOffset::UTC, UtcOffset::east(2, 0), UtcOffset::west(3, 30)];
+        let whens = [
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::new(1, 999_999_999),
+            UNIX_EPOCH + Duration::new(1_797_000_000, 123_456_789),
+            UNIX_EPOCH + Duration::from_secs(86_399),
+            UNIX_EPOCH + Duration::from_secs(253_402_300_799),
+            UNIX_EPOCH - Duration::new(5, 250_000_000),
+        ];
+        for when in whens {
+            for offset in offsets {
+                assert_eq!(civil_at(when, offset), CivilTime::from(when).to_offset(offset), "{when:?} at {offset}");
+            }
+        }
     }
 }
