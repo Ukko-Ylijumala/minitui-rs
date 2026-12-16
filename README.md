@@ -157,7 +157,7 @@ git = "https://github.com/Ukko-Ylijumala/minitui-rs"
 version = "0.1"
 ```
 
-Releases are tagged `vX.Y.Z`; use `tag = "v0.1.15"` instead of `version` to pin one exactly.
+Releases are tagged `vX.Y.Z`; use `tag = "v0.1.16"` instead of `version` to pin one exactly.
 
 Features: `log` adds `LogSink`, a backend for the `log` crate (`features = ["log"]`); `local` turns on [timesince](https://github.com/Ukko-Ylijumala/timesince-rs)'s feature of that name, the system's time zone for a log's times (`UtcOffset::local()`, Unix).
 
@@ -288,6 +288,16 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## Version History
 
+- 0.1.16: Fixes from an audit
+    - `TextSearch`: no panic in a wrapped view when a match follows a no-break or other wide space; `marked` walks a line's matches and spans together (10,000 matches in 100,000 spans: 1.7 s to 1.7 ms a frame)
+    - `ellipsize_start`, `ellipsize_end`, `fit_line`: never wider than asked, by whole grapheme clusters (an emoji with a variation selector is two columns, one piece); tab stops in `Visible` and the stderr capture by the same measure
+    - `TerminalGuard`: a guard whose terminal was already given back no longer tears the next one down when it is dropped; `restore_terminal()` is one at a time and `tui_active()` true until the terminal is back; no abort when a panic report cannot be written
+    - the stderr capture keeps reading (and dropping) what a child process that outlives it writes, so the child is not killed by `SIGPIPE`; three-byte escapes (`tput sgr0`) are left out whole
+    - `Scroll::label` / `reveal` with an offset set past the end; a wrapped `TextView` under three columns; `LogView` shows a message's line breaks and tabs as spaces
+    - the JavaScript lexer is linear on a line of `=/[` (12 s to 0.09 s for 256 KiB) and reads a regular expression after `return`, `typeof`, `case` and the like
+    - `TimeChart`: an infinite value is a gap; a span no `Duration` holds is drawn
+    - `Toast::remaining` is `None` once lapsed; dialogs taller than the screen keep their last lines; `HelpPopup` as wide as its title; a `Gauge` label cut to its column, `-0.0` shown as `0.0%`; tables with room for the header only make and count no row
+    - `FileRead` reads a binary file no further than its probe
 - 0.1.15: The signal listener is shared
     - `SignalHandler` is miniappkit's listener thread with `restore_terminal` as its `before_exit` hook; `Signal` and `SignalBuilder` are re-exports, and no caller changes
 - 0.1.14: Headings above the selection scroll into view
